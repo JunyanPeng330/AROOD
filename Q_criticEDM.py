@@ -3838,14 +3838,16 @@ def train_pure_rl(simulator, policy):
             "traffic_ordinary_max_braking_mps2": IDM_COMFORTABLE_BRAKING_MPS2,
             "traffic_emergency_braking_magnitude_mps2": ADT_EMERGENCY_BRAKING_MPS2,
             "traffic_stopped_vehicle_restart_rule": True,
-            "six_nearest_slots_are_observation_only": True,
+            "six_nearest_slots_are_observation_only": False,
+            "raw_surrounding_vehicle_slots_in_policy_state": False,
+            "policy_state_representation": ["normalized_ego_speed", "normalized_ego_acceleration", "lane_0_one_hot", "lane_1_one_hot", "lane_2_one_hot", "episode_progress"],
             "boundary_only_vehicle_replacement": True,
             "speed_limit_mps": SPEED_LIMIT,
             "max_physical_acceleration_mps2": MAX_PHYSICAL_ACCELERATION,
             "ttc_clearance_margin_m": TTC_CLEARANCE_MARGIN_M,
-            "critic_edm_features": ["front_ttc_to_5m_clearance", "front_bumper_gap", "rear_ttc_to_5m_clearance", "rear_bumper_gap"],
-            "critic_edm_lane_roles": ["current", "left", "right"],
-            "critic_edm_feature_dim": EDM_FEATURE_DIM,
+            "shared_actor_critic_edm_features": ["front_ttc_to_5m_clearance", "front_bumper_gap", "rear_ttc_to_5m_clearance", "rear_bumper_gap"],
+            "edm_absolute_lane_order": [0, 1, 2],
+            "edm_feature_dim": EDM_FEATURE_DIM,
             "actor_receives_edm_features": True,
             "actor_state_dim": EGO_STATE_DIM,
             "actor_input_dim": EGO_STATE_DIM + EDM_FEATURE_DIM,
@@ -3865,7 +3867,7 @@ def train_pure_rl(simulator, policy):
             "edm_is_shared_actor_critic_input": True,
             "edm_action_intervention": False,
             "lane_mask": "physical_adjacent_lanes_only; no TTC/EDM veto",
-            "lane_state_representation": "ego_relative_roles_current_left_right; absolute_lane_id_not_exposed_in_context",
+            "lane_state_representation": "absolute_lane_one_hot_0_1_2",
             "episode_evaluator_enabled": ENABLE_EPISODE_EVALUATOR,
             "metrics_csv": METRICS_CSV_PATH,
         }, _config_file, indent=2, ensure_ascii=False)
@@ -4498,7 +4500,7 @@ def main():
     print("Episode termination: ENABLED on the first collision; no post-collision overlap transitions.")
     print("Lane-change processing: DISABLED (no reward suspension after lane changes).")
     print(f"CSV metrics: {METRICS_CSV_PATH}")
-    print(f"Simulator: {NUM_LANES} lanes, uncapped dynamic surrounding traffic, six nearest observation slots.")
+    print(f"Simulator: {NUM_LANES} lanes, uncapped dynamic surrounding traffic; raw surrounding slots are processed into EDM before Actor-Critic input.")
     print(f"Timing: simulation={SIMULATION_FREQUENCY_HZ}Hz, policy={POLICY_FREQUENCY_HZ}Hz, "
         f"{SIMULATION_STEPS_PER_POLICY_STEP} simulator updates/policy action, "
         f"episode={MAX_EPISODE_STEPS} policy steps ({MAX_EPISODE_DURATION_S:.1f}s).")
