@@ -525,18 +525,17 @@ INITIAL_SPAWN_MAX_ATTEMPTS = 50000
 BOUNDARY_SPAWN_MAX_ATTEMPTS = 200
 
 
+EGO_STATE_DIM = 6
+EDM_LANE_ROLES = NUM_LANES
+EDM_FEATURES_PER_LANE = 4
+EDM_FEATURE_DIM = EDM_LANE_ROLES * EDM_FEATURES_PER_LANE
+ACTOR_STATE_DIM = EGO_STATE_DIM
+STATE_DIM = EGO_STATE_DIM
 NUM_SURROUNDING_VEHICLES = 6
 VEHICLE_FEATURES = 7
 NUM_VEHICLE_ROWS = NUM_SURROUNDING_VEHICLES + 1
 VEHICLE_STATE_DIM = NUM_VEHICLE_ROWS * VEHICLE_FEATURES
 CONTEXT_DIM = 5
-# Actor sees only kinematics and non-EDM context. The Critic receives a
-# separate four-value-per-lane instantaneous TTC/GAP vector.
-EDM_LANE_ROLES = 3
-EDM_FEATURES_PER_LANE = 4  # front TTC, front bumper GAP, rear TTC, rear bumper GAP
-EDM_FEATURE_DIM = EDM_LANE_ROLES * EDM_FEATURES_PER_LANE
-ACTOR_STATE_DIM = VEHICLE_STATE_DIM + CONTEXT_DIM
-STATE_DIM = ACTOR_STATE_DIM
 ACTION_DIM = 2  # execution action [normalized learned acceleration, binary KEEP/CHANGE]
 POLICY_ACTION_DIM = 2  # binary KEEP, CHANGE decision; acceleration is a conditional continuous head
 
@@ -805,169 +804,102 @@ def to_tensor(x):
 
 
 class ActorCriticPolicy(nn.Module):
-    """Actor uses ordinary observations; Critic receives instantaneous EDM features."""
-    def __init__(self, state_dim, action_dim, hidden_dim, steering_scale=None,
-                 edm_feature_dim=EDM_FEATURE_DIM):
+    """Actor and Critic both consume the same ego-plus-EDM representation."""
+    def __init__(self,state_dim,action_dim,hidden_dim,steering_scale=None,edm_feature_dim=EDM_FEATURE_DIM):
         super().__init__()
-        if action_dim != 2:
-            raise ValueError("Expected execution action [acceleration, binary KEEP/CHANGE]")
-        self.shared = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU()
-        )
-        self.action_logits = nn.Linear(hidden_dim, 2)
-        self.lane_rank_logits = nn.Linear(hidden_dim, NUM_LANES)
-        accel_context_dim = hidden_dim + 2 + NUM_LANES
-        self.acceleration_mean = nn.Sequential(
-            nn.Linear(accel_context_dim, hidden_dim // 2), nn.ReLU(),
-            nn.Linear(hidden_dim // 2, 1)
-        )
-        self.acceleration_log_std = nn.Parameter(torch.tensor([-0.5], dtype=torch.float32))
-        self.edm_feature_dim = int(edm_feature_dim)
-        self.critic = nn.Sequential(
-            nn.Linear(state_dim + self.edm_feature_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim // 2), nn.ReLU(),
-            nn.Linear(hidden_dim // 2, 1),
-        )
-        self.optimizer = Adam(self.parameters(), lr=POLICY_LR)
-
-    def features(self, state):
-        x = to_tensor(state)
-        if x.ndim == 1: x = x.unsqueeze(0)
-        return self.shared(x)
-
-    def action_distributions(self, state, valid_action_mask=None):
-        logits = self.action_logits(self.features(state))
+        if action_dim!=2: raise ValueError("Expected execution action [acceleration, binary KEEP/CHANGE]")
+        self.state_dim,self.edm_feature_dim=int(state_dim),int(edm_feature_dim)
+        self.input_dim=self.state_dim+self.edm_feature_dim
+        self.shared=nn.Sequential(nn.Linear(self.input_dim,hidden_dim),nn.ReLU(),nn.Linear(hidden_dim,hidden_dim),nn.ReLU())
+        self.action_logits=nn.Linear(hidden_dim,2); self.lane_rank_logits=nn.Linear(hidden_dim,NUM_LANES)
+        self.acceleration_mean=nn.Sequential(nn.Linear(hidden_dim+2+NUM_LANES,hidden_dim//2),nn.ReLU(),nn.Linear(hidden_dim//2,1))
+        self.acceleration_log_std=nn.Parameter(torch.tensor([-0.5],dtype=torch.float32))
+        self.critic=nn.Sequential(nn.Linear(self.input_dim,hidden_dim),nn.ReLU(),nn.Linear(hidden_dim,hidden_dim//2),nn.ReLU(),nn.Linear(hidden_dim//2,1))
+        self.optimizer=Adam(self.parameters(),lr=POLICY_LR)
+    def combined_input(self,state,edm_features):
+        x=to_tensor(state)
+        if x.ndim==1:x=x.unsqueeze(0)
+        if x.shape[-1]!=self.state_dim:raise ValueError(f"Ego state must have {self.state_dim} features; got {tuple(x.shape)}")
+        if edm_features is None:raise ValueError("EDM features are required by both Actor and Critic.")
+        e=to_tensor(edm_features)
+        if e.ndim==1:e=e.unsqueeze(0)
+        if e.shape[0]==1 and x.shape[0]>1:e=e.expand(x.shape[0],-1)
+        if e.shape!=(x.shape[0],self.edm_feature_dim):raise ValueError(f"EDM shape {tuple(e.shape)} does not match (batch, {self.edm_feature_dim})")
+        return torch.cat([x,e],dim=-1)
+    def features(self,state,edm_features):return self.shared(self.combined_input(state,edm_features))
+    def action_distributions(self,state,valid_action_mask=None,edm_features=None):
+        logits=self.action_logits(self.features(state,edm_features))
         if valid_action_mask is not None:
-            mask = torch.as_tensor(valid_action_mask, dtype=torch.bool, device=logits.device)
-            if mask.ndim == 1: mask = mask.unsqueeze(0)
-            if mask.shape[0] == 1 and logits.shape[0] > 1: mask = mask.expand(logits.shape[0], -1)
-            if mask.shape != logits.shape: raise ValueError(f"Binary mask shape {mask.shape} != logits {logits.shape}")
-            if not mask.any(dim=-1).all(): raise ValueError("Every state needs a valid binary action")
-            logits = logits.masked_fill(~mask, -1e9)
+            mask=torch.as_tensor(valid_action_mask,dtype=torch.bool,device=logits.device)
+            if mask.ndim==1:mask=mask.unsqueeze(0)
+            if mask.shape[0]==1 and logits.shape[0]>1:mask=mask.expand(logits.shape[0],-1)
+            if mask.shape!=logits.shape:raise ValueError(f"Binary mask shape {mask.shape} != logits {logits.shape}")
+            if not mask.any(dim=-1).all():raise ValueError("Every state needs a valid binary action")
+            logits=logits.masked_fill(~mask,-1e9)
         return torch.distributions.Categorical(logits=logits)
-
-    def lane_distributions(self, state, valid_target_lane_mask=None):
-        logits = self.lane_rank_logits(self.features(state))
+    def lane_distributions(self,state,valid_target_lane_mask=None,edm_features=None):
+        logits=self.lane_rank_logits(self.features(state,edm_features))
         if valid_target_lane_mask is not None:
-            mask = torch.as_tensor(valid_target_lane_mask, dtype=torch.bool, device=logits.device)
-            if mask.ndim == 1: mask = mask.unsqueeze(0)
-            if mask.shape[0] == 1 and logits.shape[0] > 1: mask = mask.expand(logits.shape[0], -1)
-            if mask.shape != logits.shape: raise ValueError(f"Target mask shape {mask.shape} != logits {logits.shape}")
-            empty = ~mask.any(dim=-1)
-            if empty.any():
-                mask = mask.clone()
-                mask[empty] = True
-            logits = logits.masked_fill(~mask, -1e9)
+            mask=torch.as_tensor(valid_target_lane_mask,dtype=torch.bool,device=logits.device)
+            if mask.ndim==1:mask=mask.unsqueeze(0)
+            if mask.shape[0]==1 and logits.shape[0]>1:mask=mask.expand(logits.shape[0],-1)
+            if mask.shape!=logits.shape:raise ValueError(f"Target mask shape {mask.shape} != logits {logits.shape}")
+            empty=~mask.any(dim=-1)
+            if empty.any():mask=mask.clone();mask[empty]=True
+            logits=logits.masked_fill(~mask,-1e9)
         return torch.distributions.Categorical(logits=logits)
-
-    def acceleration_distribution(self, state, binary_action, target_lane):
-        """Gaussian over pre-tanh acceleration, conditioned on both lane decisions."""
-        features = self.features(state)
-        batch = features.shape[0]
-        binary = torch.as_tensor(binary_action, dtype=torch.long, device=features.device).reshape(-1)
-        if binary.numel() == 1 and batch > 1: binary = binary.expand(batch)
-        target = torch.as_tensor(target_lane, dtype=torch.long, device=features.device).reshape(-1)
-        if target.numel() == 1 and batch > 1: target = target.expand(batch)
-        binary = binary.clamp(0, 1)
-        target = target.clamp(0, NUM_LANES - 1)
-        context = torch.cat([
-            features,
-            F.one_hot(binary, num_classes=2).to(features.dtype),
-            F.one_hot(target, num_classes=NUM_LANES).to(features.dtype)
-        ], dim=-1)
-        mean = self.acceleration_mean(context).squeeze(-1)
-        log_std = self.acceleration_log_std.clamp(-3.0, 0.5).expand_as(mean)
-        return torch.distributions.Normal(mean, log_std.exp())
-
+    def acceleration_distribution(self,state,binary_action,target_lane,edm_features=None):
+        h=self.features(state,edm_features); batch=h.shape[0]
+        binary=torch.as_tensor(binary_action,dtype=torch.long,device=h.device).reshape(-1)
+        if binary.numel()==1 and batch>1:binary=binary.expand(batch)
+        target=torch.as_tensor(target_lane,dtype=torch.long,device=h.device).reshape(-1)
+        if target.numel()==1 and batch>1:target=target.expand(batch)
+        context=torch.cat([h,F.one_hot(binary.clamp(0,1),2).to(h.dtype),F.one_hot(target.clamp(0,NUM_LANES-1),NUM_LANES).to(h.dtype)],dim=-1)
+        mean=self.acceleration_mean(context).squeeze(-1)
+        return torch.distributions.Normal(mean,self.acceleration_log_std.clamp(-3.0,0.5).expand_as(mean))
     @staticmethod
-    def squashed_normal_log_prob(distribution, pre_tanh_value):
-        z = torch.as_tensor(pre_tanh_value, dtype=distribution.mean.dtype,
-                            device=distribution.mean.device).reshape_as(distribution.mean)
-        return distribution.log_prob(z) - torch.log(1.0 - torch.tanh(z).pow(2) + 1e-6)
+    def squashed_normal_log_prob(distribution,pre_tanh_value):
+        z=torch.as_tensor(pre_tanh_value,dtype=distribution.mean.dtype,device=distribution.mean.device).reshape_as(distribution.mean)
+        return distribution.log_prob(z)-torch.log(1.0-torch.tanh(z).pow(2)+1e-6)
+    def act(self,state,edm_features,deterministic=False,valid_action_mask=None,valid_target_lane_mask=None,current_lane_id=None,return_aux=False):
+        dist=self.action_distributions(state,valid_action_mask,edm_features)
+        sample=torch.argmax(dist.logits,dim=-1) if deterministic else dist.sample()
+        binary=int(sample[0].detach().cpu().item()); current=int(current_lane_id) if current_lane_id is not None else 0; target=current
+        if binary==1 and valid_target_lane_mask is not None:
+            mask=torch.as_tensor(valid_target_lane_mask,dtype=torch.bool,device=dist.logits.device)
+            if mask.ndim==1:mask=mask.unsqueeze(0)
+            if mask.shape[0]==1 and dist.logits.shape[0]>1:mask=mask.expand(dist.logits.shape[0],-1)
+            mask=mask.clone()
+            if 0<=current<mask.shape[-1]:mask[:,current]=False
+            if mask.any(dim=-1).all():
+                ld=self.lane_distributions(state,mask,edm_features); li=torch.argmax(ld.logits,dim=-1) if deterministic else ld.sample()
+                target=int(li[0].detach().cpu().item())
+            else:binary,target=0,current
+        ad=self.acceleration_distribution(state,binary,target,edm_features)
+        z=ad.mean if deterministic else ad.sample()
+        action=np.asarray([float(torch.tanh(z[0]).detach().cpu().item()),float(binary)],dtype=np.float32)
+        aux={"pre_tanh_accel":float(z[0].detach().cpu().item()),"selected_target_lane":int(target),
+             "acceleration_log_prob":float(self.squashed_normal_log_prob(ad,z)[0].detach().cpu().item())}
+        return (action,aux) if return_aux else action
+    def __call__(self,state,edm_features,valid_action_mask=None,valid_target_lane_mask=None,current_lane_id=None):
+        return self.act(state,edm_features,valid_action_mask=valid_action_mask,valid_target_lane_mask=valid_target_lane_mask,current_lane_id=current_lane_id)
+    def value(self,state,edm_features):return self.critic(self.combined_input(state,edm_features)).squeeze(-1)
 
-    def act(self, state, deterministic=False, valid_action_mask=None,
-            valid_target_lane_mask=None, current_lane_id=None, return_aux=False):
-        """Sample KEEP/CHANGE, then target lane if needed, then conditional acceleration."""
-        dist = self.action_distributions(state, valid_action_mask)
-        sampled_binary = torch.argmax(dist.logits, dim=-1) if deterministic else dist.sample()
-        binary_action = int(sampled_binary[0].detach().cpu().item())
-        current = int(current_lane_id) if current_lane_id is not None else 0
-        target = current
-        if binary_action == 1 and valid_target_lane_mask is not None:
-            tm = torch.as_tensor(valid_target_lane_mask, dtype=torch.bool, device=dist.logits.device)
-            if tm.ndim == 1: tm = tm.unsqueeze(0)
-            if tm.shape[0] == 1 and dist.logits.shape[0] > 1: tm = tm.expand(dist.logits.shape[0], -1)
-            change_mask = tm.clone()
-            if 0 <= current < change_mask.shape[-1]: change_mask[:, current] = False
-            if change_mask.any(dim=-1).all():
-                lane_dist = self.lane_distributions(state, change_mask)
-                lane_index = torch.argmax(lane_dist.logits, dim=-1) if deterministic else lane_dist.sample()
-                target = int(lane_index[0].detach().cpu().item())
-            else:
-                binary_action, target = 0, current
-        accel_dist = self.acceleration_distribution(state, binary_action, target)
-        pre_tanh = accel_dist.mean if deterministic else accel_dist.sample()
-        action = np.asarray([
-            float(torch.tanh(pre_tanh[0]).detach().cpu().item()), float(binary_action)
-        ], dtype=np.float32)
-        aux = {
-            "pre_tanh_accel": float(pre_tanh[0].detach().cpu().item()),
-            "selected_target_lane": int(target),
-            "acceleration_log_prob": float(self.squashed_normal_log_prob(accel_dist, pre_tanh)[0].detach().cpu().item())
-        }
-        return (action, aux) if return_aux else action
-
-    def __call__(self, state, valid_action_mask=None, valid_target_lane_mask=None, current_lane_id=None):
-        return self.act(state, valid_action_mask=valid_action_mask,
-                        valid_target_lane_mask=valid_target_lane_mask,
-                        current_lane_id=current_lane_id)
-
-    def value(self, state, edm_features=None):
-        """Estimate expected task return from state plus instantaneous TTC/GAP."""
-        state_tensor = to_tensor(state)
-        if state_tensor.ndim == 1:
-            state_tensor = state_tensor.unsqueeze(0)
-        if edm_features is None:
-            edm_tensor = torch.zeros(
-                (state_tensor.shape[0], self.edm_feature_dim),
-                dtype=state_tensor.dtype, device=state_tensor.device,
-            )
-        else:
-            edm_tensor = to_tensor(edm_features)
-            if edm_tensor.ndim == 1:
-                edm_tensor = edm_tensor.unsqueeze(0)
-            if edm_tensor.shape[0] == 1 and state_tensor.shape[0] > 1:
-                edm_tensor = edm_tensor.expand(state_tensor.shape[0], -1)
-            if edm_tensor.shape != (state_tensor.shape[0], self.edm_feature_dim):
-                raise ValueError(
-                    f"Critic EDM shape {tuple(edm_tensor.shape)} does not match "
-                    f"(batch, {self.edm_feature_dim})"
-                )
-        return self.critic(torch.cat([state_tensor, edm_tensor], dim=-1)).squeeze(-1)
-
-
-def lane_policy_diagnostic(policy, state, valid_action_mask, sampled_action, phase, episode, step,
-                           selected_target_lane=-1, valid_target_lane_mask=None, current_lane_id=None):
+def lane_policy_diagnostic(policy,state,edm_features,valid_action_mask,sampled_action,phase,episode,step,
+                           selected_target_lane=-1,valid_target_lane_mask=None,current_lane_id=None):
     with torch.no_grad():
-        x = to_tensor(state)
-        if x.ndim == 1: x = x.unsqueeze(0)
-        h = policy.shared(x)
-        lane_logits = policy.lane_rank_logits(h)
+        h=policy.features(state,edm_features); logits=policy.lane_rank_logits(h)
         if valid_target_lane_mask is not None:
-            lm = torch.as_tensor(valid_target_lane_mask, dtype=torch.bool, device=lane_logits.device)
-            if lm.ndim == 1: lm = lm.unsqueeze(0)
-            if lm.shape[0] == 1 and lane_logits.shape[0] > 1: lm = lm.expand(lane_logits.shape[0], -1)
-            lane_probs = torch.softmax(lane_logits.masked_fill(~lm, -1e9), dim=-1) if lm.any(dim=-1).all() else torch.zeros_like(lane_logits)
-        else:
-            lane_probs = torch.softmax(lane_logits, dim=-1)
-    i = int(np.clip(np.rint(float(sampled_action[1])), 0, 1))
-    print("[LANE RANKING DECISION]", f"phase={phase}", f"episode={episode}", f"step={step}",
-          f"current_lane={current_lane_id}",
+            lm=torch.as_tensor(valid_target_lane_mask,dtype=torch.bool,device=logits.device)
+            if lm.ndim==1:lm=lm.unsqueeze(0)
+            if lm.shape[0]==1 and logits.shape[0]>1:lm=lm.expand(logits.shape[0],-1)
+            probs=torch.softmax(logits.masked_fill(~lm,-1e9),dim=-1) if lm.any(dim=-1).all() else torch.zeros_like(logits)
+        else:probs=torch.softmax(logits,dim=-1)
+    i=int(np.clip(np.rint(float(sampled_action[1])),0,1))
+    print("[LANE RANKING DECISION]",f"phase={phase}",f"episode={episode}",f"step={step}",f"current_lane={current_lane_id}",
           f"valid_target_lane_mask={None if valid_target_lane_mask is None else np.asarray(valid_target_lane_mask,dtype=bool).tolist()}",
-          f"target_lane_probs={np.round(lane_probs.squeeze(0).cpu().numpy(),4).tolist()}",
-          f"selected_target_lane={selected_target_lane}",
-          f"derived_action={('KEEP','CHANGE')[i]}")
+          f"target_lane_probs={np.round(probs.squeeze(0).cpu().numpy(),4).tolist()}",
+          f"selected_target_lane={selected_target_lane}",f"derived_action={('KEEP','CHANGE')[i]}")
 
 # ============================================================
 # 6. Highway-env Simulator Adapter
@@ -975,11 +907,10 @@ def lane_policy_diagnostic(policy, state, valid_action_mask, sampled_action, pha
 
 
 class HighwaySimulator:
-    """Highway-env wrapper with ADT traffic and six ego observation slots.
+    """Highway-env wrapper with ADT traffic and ego-only state plus shared EDM.
 
-    The Actor observation contains vehicle kinematics and ego-relative context.
-    Instantaneous TTC/GAP features for current, left and right lane roles are
-    exposed separately through get_critic_edm_features() for the Critic only.
+    Surrounding traffic is represented to both networks by the same fixed-order
+    absolute-lane TTC/GAP feature vector.
     """
 
     def __init__(self, state_dim=STATE_DIM, action_dim=ACTION_DIM,
@@ -1409,41 +1340,23 @@ class HighwaySimulator:
         return lane_ttc
 
     def get_critic_edm_features(self):
-        """Normalized instantaneous TTC/GAP for current, left and right lanes.
-
-        Order per role: front TTC-to-5m-clearance, front physical bumper GAP,
-        rear TTC-to-5m-clearance, rear physical bumper GAP. Infinite TTC/GAP
-        maps to the configured maximum; no risk score or future rollout exists.
-        """
-        metrics = self._min_ttc_by_lane()
-        ego_lane = int(self.env.unwrapped.vehicle.lane_index[2])
-        features = []
-        for lane_id in (ego_lane, ego_lane + 1, ego_lane - 1):
-            values = metrics.get(lane_id, {})
-            for ttc_key, gap_key in (
-                ("front_ttc_buffer", "front_gap"),
-                ("rear_ttc_buffer", "rear_gap"),
-            ):
-                try:
-                    ttc = float(values.get(ttc_key, float("inf")))
-                except (TypeError, ValueError):
-                    ttc = float("inf")
-                try:
-                    gap = float(values.get(gap_key, float("inf")))
-                except (TypeError, ValueError):
-                    gap = float("inf")
-                if not np.isfinite(ttc):
-                    ttc = EDM_TTC_INPUT_MAX_S
-                if not np.isfinite(gap):
-                    gap = EDM_GAP_INPUT_MAX_M
-                features.extend((
-                    float(np.clip(ttc / EDM_TTC_INPUT_MAX_S, 0.0, 1.0)),
-                    float(np.clip(gap / EDM_GAP_INPUT_MAX_M, -1.0, 1.0)),
-                ))
-        result = np.asarray(features, dtype=np.float32)
-        if result.shape != (EDM_FEATURE_DIM,) or not np.all(np.isfinite(result)):
-            raise RuntimeError(f"Invalid instantaneous EDM feature vector: {result}")
+        """12 normalized TTC/GAP features in fixed absolute-lane order [0,1,2]."""
+        metrics=self._min_ttc_by_lane(); features=[]
+        for lane_id in range(NUM_LANES):
+            values=metrics.get(lane_id,{})
+            for side in ("front","rear"):
+                present=values.get(f"{side}_vehicle_id") is not None
+                ttc=float(values.get(f"{side}_ttc_buffer",float("inf")))
+                gap=float(values.get(f"{side}_gap",float("inf")))
+                if not present:ttc_value,gap_value=1.1,1.1
+                else:
+                    ttc_value=1.0 if not np.isfinite(ttc) else float(np.clip(ttc/EDM_TTC_INPUT_MAX_S,0.0,1.0))
+                    gap_value=1.0 if not np.isfinite(gap) else float(np.clip(gap/EDM_GAP_INPUT_MAX_M,-1.0,1.0))
+                features.extend((ttc_value,gap_value))
+        result=np.asarray(features,dtype=np.float32)
+        if result.shape!=(EDM_FEATURE_DIM,) or not np.all(np.isfinite(result)):raise RuntimeError(f"Invalid instantaneous EDM feature vector: {result}")
         return result
+    get_edm_features=get_critic_edm_features
 
     def _edm_interpretation_by_lane(self, lane_metrics=None):
         """Raw TTC/GAP snapshot for diagnostics; no categories or risk scores."""
@@ -2788,7 +2701,20 @@ HighwaySimulator._initialize_continuous_traffic = _initialize_continuous_traffic
 HighwaySimulator._maintain_continuous_traffic = _maintain_continuous_traffic
 HighwaySimulator._assert_continuous_traffic_invariant = _assert_continuous_traffic_invariant
 HighwaySimulator._sanitize_all_traffic_speeds = _sanitize_all_traffic_speeds
-HighwaySimulator._encode_state = _six_slot_state
+def _ego_only_state(self,obs=None):
+    """Six-dimensional ego state; surrounding traffic is supplied only through EDM."""
+    ego=self.env.unwrapped.vehicle
+    speed=float(np.clip(float(ego.speed)/max(SPEED_LIMIT_MPS,1e-6),0.0,1.5))
+    try:acceleration=float(ego.action.get("acceleration",0.0))
+    except (AttributeError,TypeError,ValueError):acceleration=0.0
+    acceleration=float(np.clip(acceleration/max(MAX_PHYSICAL_ACCELERATION,1e-6),-1.0,1.0))
+    lane_id=int(ego.lane_index[2]); one_hot=np.zeros(NUM_LANES,dtype=np.float32)
+    if 0<=lane_id<NUM_LANES:one_hot[lane_id]=1.0
+    progress=float(np.clip(self.step_count/max(1,self.max_steps),0.0,1.0))
+    state=np.concatenate((np.asarray([speed,acceleration],dtype=np.float32),one_hot,np.asarray([progress],dtype=np.float32)))
+    if state.shape!=(EGO_STATE_DIM,) or not np.all(np.isfinite(state)):raise RuntimeError(f"Invalid ego-only state vector: {state}")
+    return state
+HighwaySimulator._encode_state=_ego_only_state
 
 
 def create_highway_simulator(render_mode=None):
@@ -3273,7 +3199,8 @@ def update_policy(policy, state, action, reward, next_state, done,
 
     binary_dist = policy.action_distributions(
         st, torch.as_tensor(valid_action_mask, dtype=torch.bool, device=DEVICE).reshape(1, -1)
-        if valid_action_mask is not None else None
+        if valid_action_mask is not None else None,
+        edm_features=edm_features
     )
     binary_log_prob = binary_dist.log_prob(torch.as_tensor(
         [sampled_lane_action], dtype=torch.long, device=DEVICE
@@ -3288,7 +3215,7 @@ def update_policy(policy, state, action, reward, next_state, done,
         if current_lane_id is not None and 0 <= int(current_lane_id) < lane_mask.shape[-1]:
             lane_mask[:, int(current_lane_id)] = False
         if lane_mask.any(dim=-1).all():
-            lane_dist = policy.lane_distributions(st, lane_mask)
+            lane_dist = policy.lane_distributions(st, lane_mask, edm_features=edm_features)
             target_log_prob = lane_dist.log_prob(torch.as_tensor(
                 [int(selected_target_lane)], dtype=torch.long, device=DEVICE
             ))
@@ -3300,7 +3227,7 @@ def update_policy(policy, state, action, reward, next_state, done,
         )))
     )
     pre_tanh = torch.as_tensor([accel_value], dtype=torch.float32, device=DEVICE)
-    accel_dist = policy.acceleration_distribution(st, sampled_lane_action, sampled_target)
+    accel_dist = policy.acceleration_distribution(st, sampled_lane_action, sampled_target, edm_features=edm_features)
     acceleration_log_prob = policy.squashed_normal_log_prob(accel_dist, pre_tanh)
 
     # This is a joint, hierarchically conditioned policy: acceleration is
@@ -3918,7 +3845,11 @@ def train_pure_rl(simulator, policy):
             "critic_edm_features": ["front_ttc_to_5m_clearance", "front_bumper_gap", "rear_ttc_to_5m_clearance", "rear_bumper_gap"],
             "critic_edm_lane_roles": ["current", "left", "right"],
             "critic_edm_feature_dim": EDM_FEATURE_DIM,
-            "actor_receives_edm_features": False,
+            "actor_receives_edm_features": True,
+            "actor_state_dim": EGO_STATE_DIM,
+            "actor_input_dim": EGO_STATE_DIM + EDM_FEATURE_DIM,
+            "critic_input_dim": EGO_STATE_DIM + EDM_FEATURE_DIM,
+            "edm_absolute_lane_order": [0, 1, 2],
             "edm_prediction_horizon_enabled": False,
             "edm_reward_shaping_enabled": False,
             "ttc_semantics": "physical_ttc_separate_from_time_to_clearance_buffer",
@@ -3929,7 +3860,8 @@ def train_pure_rl(simulator, policy):
             "lane_change_processing_steps": LANE_CHANGE_PROCESSING_STEPS,
             "collision_counting": "one_event_per_uninterrupted_collision_contact_episode",
             "collision_contact_steps_logged_separately": True,
-            "edm_is_critic_input_only": True,
+            "edm_is_critic_input_only": False,
+            "edm_is_shared_actor_critic_input": True,
             "edm_action_intervention": False,
             "lane_mask": "physical_adjacent_lanes_only; no TTC/EDM veto",
             "lane_state_representation": "ego_relative_roles_current_left_right; absolute_lane_id_not_exposed_in_context",
@@ -4559,9 +4491,9 @@ def main():
     if torch.cuda.is_available():
         print("GPU:", torch.cuda.get_device_name(0))
     print(f"Startup: NORMAL ONLINE RL TRAINING ({NUM_ONLINE_EPISODES} episodes); no diagnostic-only phase.")
-    print(f"Dimensions: state={STATE_DIM}, policy_action={POLICY_ACTION_DIM} [KEEP/CHANGE], execution_action={ACTION_DIM}.")
+    print(f"Dimensions: ego_state={EGO_STATE_DIM}, EDM={EDM_FEATURE_DIM}, shared_actor_critic_input={EGO_STATE_DIM + EDM_FEATURE_DIM}, policy_action={POLICY_ACTION_DIM}, execution_action={ACTION_DIM}.")
     print("Control: hierarchical stochastic policy selects KEEP/CHANGE, then a physically valid adjacent target, then conditional acceleration.")
-    print(f"EDM: instantaneous TTC/GAP only; Critic feature dimension={EDM_FEATURE_DIM}; no horizon, reward shaping, or action intervention.")
+    print(f"EDM: instantaneous TTC/GAP; same {EDM_FEATURE_DIM} features enter Actor and Critic in absolute lane order [0,1,2]; no horizon, reward shaping, or action intervention.")
     print("Episode termination: ENABLED on the first collision; no post-collision overlap transitions.")
     print("Lane-change processing: DISABLED (no reward suspension after lane changes).")
     print(f"CSV metrics: {METRICS_CSV_PATH}")
