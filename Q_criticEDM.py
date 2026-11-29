@@ -3318,10 +3318,10 @@ def build_fixed_reward_function():
 
 def _hybrid_action_log_probability(policy, states, actions, pre_tanh_accels, masks,
                                   selected_target_lanes=None, target_lane_masks=None,
-                                  current_lane_ids=None):
+                                  current_lane_ids=None, edm_features=None):
     """Joint log-likelihood for lane action, target lane, and conditional acceleration."""
     binary_actions = torch.clamp(torch.round(actions[:, 1]).long(), 0, 1)
-    binary_dist = policy.action_distributions(states, torch.as_tensor(masks, dtype=torch.bool, device=DEVICE))
+    binary_dist = policy.action_distributions(states, torch.as_tensor(masks, dtype=torch.bool, device=DEVICE), edm_features=edm_features)
     binary_log_prob = binary_dist.log_prob(binary_actions)
     target_log_prob = torch.zeros_like(binary_log_prob)
     batch = actions.shape[0]
@@ -3342,10 +3342,10 @@ def _hybrid_action_log_probability(policy, states, actions, pre_tanh_accels, mas
             has_candidates = selected_mask.any(dim=-1)
             if has_candidates.any():
                 candidate_rows = selected_rows[has_candidates]
-                lane_dist = policy.lane_distributions(states[candidate_rows], selected_mask[has_candidates])
+                lane_dist = policy.lane_distributions(states[candidate_rows], selected_mask[has_candidates], edm_features=edm_features[candidate_rows])
                 target_log_prob[candidate_rows] = lane_dist.log_prob(lanes[candidate_rows])
     pre_tanh = torch.as_tensor(pre_tanh_accels, dtype=actions.dtype, device=DEVICE).reshape(-1)
-    accel_dist = policy.acceleration_distribution(states, binary_actions, effective_targets)
+    accel_dist = policy.acceleration_distribution(states, binary_actions, effective_targets, edm_features=edm_features)
     acceleration_log_prob = policy.squashed_normal_log_prob(accel_dist, pre_tanh)
     return binary_log_prob + target_log_prob + acceleration_log_prob
 
@@ -3373,9 +3373,9 @@ def collect_reference_rollouts(simulator, policy, reward_function):
         record_episode_start(simulator, "reference_collection", episode + 1, state)
         lane_change_processing_remaining = 0
         trajectory = {
-            "states": [], "actions": [], "pre_tanh_accels": [], "masks": [],
+            "states": [], "edm_features": [], "actions": [], "pre_tanh_accels": [], "masks": [],
             "selected_target_lanes": [], "target_lane_masks": [], "current_lane_ids": [],
-            "rewards": [], "next_states": [], "terminated": []
+            "rewards": [], "next_states": [], "next_edm_features": [], "terminated": []
         }
         lane_counters = make_lane_request_counters()
         action_mask_counters = make_action_mask_counters()
@@ -3415,6 +3415,7 @@ def collect_reference_rollouts(simulator, policy, reward_function):
                 safety_info=safety_info,
             )
             next_state = np.asarray(next_state, dtype=np.float32)
+            next_edm_features = simulator.get_edm_features()
             sync_lane_completion_counters(lane_counters, simulator, seen_completed)
 
             safety_violation = bool(
@@ -3451,6 +3452,7 @@ def collect_reference_rollouts(simulator, policy, reward_function):
                 lane_change_processing_remaining = LANE_CHANGE_PROCESSING_STEPS
 
             trajectory["states"].append(state.copy())
+            trajectory["edm_features"].append(current_edm_features.copy())
             trajectory["actions"].append(sampled_action.copy())
             trajectory["pre_tanh_accels"].append(pre_tanh_accel)
             trajectory["masks"].append(valid_mask.copy())
@@ -3459,6 +3461,7 @@ def collect_reference_rollouts(simulator, policy, reward_function):
             trajectory["current_lane_ids"].append(int(current_lane_id))
             trajectory["rewards"].append(float(reward))
             trajectory["next_states"].append(next_state.copy())
+            trajectory["next_edm_features"].append(next_edm_features.copy())
             is_terminated = (
                 bool(step_info.get("terminated", False) or offroad)
                 if isinstance(step_info, dict) else bool(done or offroad)
@@ -3524,9 +3527,9 @@ def collect_reference_rollouts(simulator, policy, reward_function):
     flattened = {
         key: np.concatenate([np.asarray(traj[key]) for traj in trajectories], axis=0)
         for key in (
-            "states", "actions", "pre_tanh_accels", "masks",
+            "states", "edm_features", "actions", "pre_tanh_accels", "masks",
             "selected_target_lanes", "target_lane_masks", "current_lane_ids",
-            "rewards", "next_states", "terminated", "returns"
+            "rewards", "next_states", "next_edm_features", "terminated", "returns"
         )
     }
     reference_data_path = os.path.join("data", "binary_lane_ranked_reference_rollouts.npz")
@@ -3547,6 +3550,7 @@ def warm_start_policy_from_reference(policy, reference_data):
     This is deliberately separate from the online one-step Actor-Critic update.
     """
     states = to_tensor(reference_data["states"])
+    edm_features = to_tensor(reference_data["edm_features"])
     actions = to_tensor(reference_data["actions"])
     pre_tanh = to_tensor(reference_data["pre_tanh_accels"]).reshape(-1)
     masks = torch.as_tensor(reference_data["masks"], dtype=torch.bool, device=DEVICE)
@@ -3556,7 +3560,7 @@ def warm_start_policy_from_reference(policy, reference_data):
     returns = to_tensor(reference_data["returns"]).reshape(-1)
 
     with torch.no_grad():
-        baseline = policy.value(states).reshape(-1)
+        baseline = policy.value(states, edm_features).reshape(-1)
         advantages = returns - baseline
         if advantages.numel() > 1:
             advantages = (advantages - advantages.mean()) / (
@@ -3575,6 +3579,7 @@ def warm_start_policy_from_reference(policy, reference_data):
         for start in range(0, count, batch_size):
             idx = permutation[start:start + batch_size]
             batch_states = states[idx]
+            batch_edm_features = edm_features[idx]
             batch_actions = actions[idx]
             batch_pre_tanh = pre_tanh[idx]
             batch_masks = masks[idx]
@@ -3586,10 +3591,11 @@ def warm_start_policy_from_reference(policy, reference_data):
 
             log_prob = _hybrid_action_log_probability(
                 policy, batch_states, batch_actions, batch_pre_tanh, batch_masks,
-                batch_target_lanes, batch_target_masks, batch_current_lanes
+                batch_target_lanes, batch_target_masks, batch_current_lanes,
+                edm_features=batch_edm_features
             )
             actor_loss = -(batch_weights.detach() * log_prob).mean()
-            predicted_returns = policy.value(batch_states).reshape(-1)
+            predicted_returns = policy.value(batch_states, batch_edm_features).reshape(-1)
             critic_loss = F.mse_loss(predicted_returns, batch_returns)
             loss = actor_loss + critic_loss
 
