@@ -3391,8 +3391,9 @@ def collect_reference_rollouts(simulator, policy, reward_function):
             record_action_mask(action_mask_counters, valid_mask)
             target_lane_mask = np.asarray(simulator.get_valid_target_lane_mask(), dtype=bool)
             current_lane_id = int(simulator.env.unwrapped.vehicle.lane_index[2])
+            current_edm_features = simulator.get_edm_features()
             sampled_action, policy_aux = policy.act(
-                state, deterministic=False, valid_action_mask=valid_mask,
+                state, edm_features=current_edm_features, deterministic=False, valid_action_mask=valid_mask,
                 valid_target_lane_mask=target_lane_mask,
                 current_lane_id=current_lane_id, return_aux=True,
             )
@@ -3935,10 +3936,10 @@ def train_pure_rl(simulator, policy):
             else:
                 no_safe_target_lane_steps += 1
             current_lane_id = int(simulator.env.unwrapped.vehicle.lane_index[2])
-            critic_edm_features = simulator.get_critic_edm_features()
+            critic_edm_features = simulator.get_edm_features()
             lane_occupancy_counts[current_lane_id] += 1
             sampled_action, policy_aux = policy.act(
-                state, deterministic=False, valid_action_mask=valid_mask,
+                state, edm_features=critic_edm_features, deterministic=False, valid_action_mask=valid_mask,
                 valid_target_lane_mask=target_lane_mask,
                 current_lane_id=current_lane_id, return_aux=True,
             )
@@ -3946,7 +3947,7 @@ def train_pure_rl(simulator, policy):
             pre_tanh_accel = float(policy_aux.get("pre_tanh_accel", 0.0))
             selected_target_lane = int(policy_aux.get("selected_target_lane", -1))
             lane_policy_diagnostic(
-                policy, state, valid_mask, sampled_action, phase="pure_rl",
+                policy, state, critic_edm_features, valid_mask, sampled_action, phase="pure_rl",
                 episode=episode + 1, step=t + 1, selected_target_lane=selected_target_lane,
                 valid_target_lane_mask=target_lane_mask,
                 current_lane_id=current_lane_id,
@@ -3984,7 +3985,7 @@ def train_pure_rl(simulator, policy):
                 safety_info=safety_info,
             )
             next_state = np.asarray(next_state, dtype=np.float32)
-            next_critic_edm_features = simulator.get_critic_edm_features()
+            next_critic_edm_features = simulator.get_edm_features()
             executed_action = np.asarray(
                 step_info.get("executed_policy_action", policy_action),
                 dtype=np.float32,
