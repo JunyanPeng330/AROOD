@@ -4,7 +4,7 @@ Contains the HighwayEnv adapter, observation/EDM interpretation, physical
 adjacent-lane masks, hierarchical KEEP/CHANGE -> target-lane -> acceleration
 policy, one-step lane-change reward processing, reward construction, online
 Actor-Critic updates, and CSV/JSONL experiment logging. Instantaneous EDM TTC/GAP
-features condition the Critic only; they never veto or rewrite the learned action.
+features condition both Actor and Critic; they never veto or rewrite the learned action.
 """
 
 # Research baseline; lane changes are represented as instantaneous transitions.
@@ -1011,8 +1011,8 @@ class HighwaySimulator:
 
         #print("at the end of _encode_state(), the state becomes: ", state)
 
-        # EDM is excluded from the Actor observation and supplied separately
-        # to the Critic as instantaneous TTC/GAP features.
+        # Legacy raw-vehicle encoder; the active encoder is _ego_only_state,
+        # and both networks receive traffic context through the EDM vector.
         return np.nan_to_num(state, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
 
 
@@ -2589,7 +2589,7 @@ def _no_negative_transition_record(self, *args, **kwargs):
 # ---------------------------------------------------------------------------
 
 def _six_slot_state(self, obs=None):
-    """Encode nearest front/rear vehicle in each lane, in a fixed lane order."""
+    """Legacy six-slot diagnostic encoder; not used as a policy observation."""
     env = self.env.unwrapped
     ego = env.vehicle
     ego_s = _road_s(self, ego)
@@ -3852,7 +3852,7 @@ def train_pure_rl(simulator, policy):
             "actor_state_dim": EGO_STATE_DIM,
             "actor_input_dim": EGO_STATE_DIM + EDM_FEATURE_DIM,
             "critic_input_dim": EGO_STATE_DIM + EDM_FEATURE_DIM,
-            "edm_absolute_lane_order": [0, 1, 2],
+            "edm_feature_order_per_lane": ["front_ttc", "front_physical_gap", "rear_ttc", "rear_physical_gap"],
             "edm_prediction_horizon_enabled": False,
             "edm_reward_shaping_enabled": False,
             "ttc_semantics": "physical_ttc_separate_from_time_to_clearance_buffer",
