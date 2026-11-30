@@ -1445,12 +1445,12 @@ class HighwaySimulator:
 
             if INSTANT_LANE_CHANGE_MODE:
                 stats = getattr(self, "_lane_change_stats", None)
-                lane_change_started = True
                 if stats is not None:
                     stats["requested"] = int(stats.get("requested", 0)) + 1
                     if safety_info.get("lane_change_blocked", False):
                         stats["rejected"] = int(stats.get("rejected", 0)) + 1
                     else:
+                        lane_change_started = True
                         stats["accepted"] = int(stats.get("accepted", 0)) + 1
                         stats["started"] = int(stats.get("started", 0)) + 1
 
@@ -2673,6 +2673,87 @@ def create_highway_simulator(render_mode=None):
         render_mode=render_mode,
     )
 
+def validate_simulator_handshake(simulator):
+    """Run one instrumented KEEP transition and verify the 15:1 time contract."""
+    state = simulator.reset(seed=SEED)
+    edm = simulator.get_edm_features()
+    if state.shape != (EGO_STATE_DIM,) or not np.all(np.isfinite(state)):
+        raise RuntimeError(f"Invalid reset state: {state.shape}")
+    if edm.shape != (EDM_FEATURE_DIM,) or not np.all(np.isfinite(edm)):
+        raise RuntimeError(f"Invalid reset EDM: {edm.shape}")
+
+    base_env = simulator.env.unwrapped
+    config = base_env.config
+    if int(config["simulation_frequency"]) != SIMULATION_FREQUENCY_HZ:
+        raise RuntimeError("HighwayEnv simulation_frequency does not match experiment config.")
+    if int(config["policy_frequency"]) != POLICY_FREQUENCY_HZ:
+        raise RuntimeError("HighwayEnv policy_frequency does not match experiment config.")
+    if int(config["vehicles_count"]) <= 0:
+        raise RuntimeError("Native HighwayEnv background traffic is disabled.")
+    if len(base_env.road.vehicles) <= 1:
+        raise RuntimeError("Native HighwayEnv did not create background traffic.")
+
+    road = base_env.road
+    original_road_step = road.step
+    original_env_step = simulator.env.step
+    counts = {"env_step_calls": 0, "physics_step_calls": 0}
+
+    def counted_road_step(dt):
+        counts["physics_step_calls"] += 1
+        return original_road_step(dt)
+
+    def counted_env_step(action):
+        counts["env_step_calls"] += 1
+        return original_env_step(action)
+
+    road.step = counted_road_step
+    simulator.env.step = counted_env_step
+    lane_before = int(base_env.vehicle.lane_index[2])
+    try:
+        next_state, _, done, info = simulator.step(
+            np.asarray([0.0, 0.0], dtype=np.float32),
+            safety_info={
+                "requested_target_lane_id": lane_before,
+                "executed_target_lane_id": lane_before,
+            },
+        )
+    finally:
+        road.step = original_road_step
+        simulator.env.step = original_env_step
+
+    if counts["env_step_calls"] != 1:
+        raise RuntimeError(
+            f"Expected one env.step() call per policy decision; observed {counts['env_step_calls']}."
+        )
+    if counts["physics_step_calls"] != SIMULATION_STEPS_PER_POLICY_STEP:
+        raise RuntimeError(
+            "Simulator/policy handshake mismatch: "
+            f"expected {SIMULATION_STEPS_PER_POLICY_STEP} physics updates, "
+            f"observed {counts['physics_step_calls']}."
+        )
+    if simulator.step_count != 1:
+        raise RuntimeError(f"Expected one policy transition, got step_count={simulator.step_count}.")
+    if next_state.shape != (EGO_STATE_DIM,) or not np.all(np.isfinite(next_state)):
+        raise RuntimeError("The post-step observation is invalid or non-finite.")
+    next_edm = simulator.get_edm_features()
+    if next_edm.shape != (EDM_FEATURE_DIM,) or not np.all(np.isfinite(next_edm)):
+        raise RuntimeError("The post-step EDM observation is invalid or non-finite.")
+    if int(info.get("simulator_updates_per_policy_action", -1)) != SIMULATION_STEPS_PER_POLICY_STEP:
+        raise RuntimeError("Transition info reports an inconsistent physics-step count.")
+
+    print(
+        "[SIMULATOR HANDSHAKE OK]",
+        f"env.step_calls={counts['env_step_calls']}",
+        f"physics_updates={counts['physics_step_calls']}",
+        f"sim_dt={SIMULATION_DT_S:.6f}s",
+        f"policy_dt={POLICY_DT_S:.6f}s",
+        f"native_traffic={len(base_env.road.vehicles) - 1}",
+        f"terminated={bool(done)}",
+    )
+    # Start training from a clean deterministic reset, not from the smoke-test step.
+    simulator.reset(seed=SEED)
+    return True
+
 
 # ============================================================
 # 4. Reward and n-step Actor-Critic update
@@ -3068,6 +3149,7 @@ def main():
     print("Lane-action masking: physical road boundaries only.")
     print("Collision: native simulator geometry; actual collision terminates the episode.")
     simulator = create_highway_simulator()
+    validate_simulator_handshake(simulator)
     policy = EDMActorCritic().to(DEVICE)
     print(
         f"Input dimensions: ego={EGO_STATE_DIM}, EDM={EDM_FEATURE_DIM}, "
