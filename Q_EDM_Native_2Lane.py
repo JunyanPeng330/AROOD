@@ -745,7 +745,7 @@ class EDMActorCritic(nn.Module):
 
 
 class HighwaySimulator:
-    """Highway-env wrapper with ADT traffic and four nearest-vehicle EDM slots (front/rear in each lane).
+    """Highway-env wrapper with native traffic and four nearest-vehicle EDM slots (front/rear in each lane).
 
     The Actor observation contains the ego state. Fixed-order TTC/GAP features
     are exposed separately and concatenated with ego state for Actor and Critic.
@@ -1443,6 +1443,17 @@ class HighwaySimulator:
                 safety_info["lane_change_blocked"] = True
                 lane_rejection_reason = "target_lane_feasibility_check_failed"
 
+            if INSTANT_LANE_CHANGE_MODE:
+                stats = getattr(self, "_lane_change_stats", None)
+                lane_change_started = True
+                if stats is not None:
+                    stats["requested"] = int(stats.get("requested", 0)) + 1
+                    if safety_info.get("lane_change_blocked", False):
+                        stats["rejected"] = int(stats.get("rejected", 0)) + 1
+                    else:
+                        stats["accepted"] = int(stats.get("accepted", 0)) + 1
+                        stats["started"] = int(stats.get("started", 0)) + 1
+
             if safety_info.get("lane_change_blocked", False):
                 lane_action_id = 0
                 lane_name = "KEEP"
@@ -1724,6 +1735,10 @@ class HighwaySimulator:
             "lane_change_processing_time_s": float(LANE_CHANGE_PROCESSING_STEPS * POLICY_STEP_DURATION_S),
             "requested_lane_action_id": int(requested_lane_action_id),
             "lane_action_ignored_during_processing": bool(lane_action_ignored_during_processing),
+            "lane_action_rejected": bool(
+                requested_lane_action_id == 1 and lane_action_id == 0
+                and lane_rejection_reason not in ("none", None)
+            ),
             "one_env_step_call_per_policy_action": True,
             "simulator_updates_per_policy_action": int(SIMULATION_SUBSTEPS_PER_POLICY),
             "policy_decision_frequency_hz": int(POLICY_FREQUENCY_HZ),
@@ -2788,8 +2803,8 @@ def train(simulator, policy):
         "learning_update": "online_n_step_actor_critic",
         "n_step_return_horizon": int(N_STEP_RETURN),
         "collision_penalty": float(COLLISION_PENALTY_MULTIPLIER),
-        "actor_input": "ego_state_plus_fixed_absolute_lane_order_12D_EDM",
-        "critic_input": "ego_state_plus_fixed_absolute_lane_order_12D_EDM",
+        "actor_input": "ego_state_plus_fixed_absolute_lane_order_8D_EDM",
+        "critic_input": "ego_state_plus_fixed_absolute_lane_order_8D_EDM",
         "actor_receives_edm": True,
         "critic_receives_edm": True,
         "edm_reward_shaping": False,
@@ -2799,7 +2814,7 @@ def train(simulator, policy):
         "lane_change_mode": "instantaneous",
         "lane_change_processing_steps": 0,
         "lane_change_processing_duration_s": 0.0,
-        "new_lane_change_requests_blocked_during_active_manoeuvre": True,
+        "new_lane_change_requests_blocked_during_active_manoeuvre": False,
         "collision_detection": "native_HighwayEnv_vehicle_body_geometry",
         "traffic_environment_source": "native HighwayEnv IDM/MOBIL traffic; no custom traffic manager",
     })
@@ -2869,6 +2884,7 @@ def train(simulator, policy):
             training_action_aux = dict(action_aux)
             training_action_aux["lane_action_ignored_during_processing"] = bool(
                 info.get("lane_action_ignored_during_processing", False)
+                or info.get("lane_action_rejected", False)
             )
             training_action_aux["lane_change_locked"] = bool(
                 action_aux.get("lane_change_locked", False)
@@ -3045,7 +3061,7 @@ def main():
         f"background speed follows native traffic dynamics."
     )
     print(
-        f"EDM: 3 lanes x [front TTC-to-{TTC_CLEARANCE_MARGIN_M:.1f}m, front physical GAP, "
+        f"EDM: 2 lanes x [front TTC-to-{TTC_CLEARANCE_MARGIN_M:.1f}m, front physical GAP, "
         "rear TTC-to-margin, rear physical GAP]. No risk scores, reward shaping, "
         "prediction horizon, action veto or override."
     )
