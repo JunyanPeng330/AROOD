@@ -423,8 +423,8 @@ TRAFFIC_REAR_SPAWN_MAX_M = TRAFFIC_REFERENCE_REAR_M + TRAFFIC_ENTRY_BUFFER_M
 MAX_SURROUNDING_TRAFFIC_VEHICLES = None
 TRAFFIC_TARGET_COUNT = None
 TRAFFIC_EXPECTED_REFERENCE_POPULATION = None
-TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE = 1
-TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE = 1
+TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE = 2
+TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE = 2
 TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE = 1
 MIN_INITIAL_GAP_M = 100.0
 MIN_INSERTION_GAP_M = 200.0
@@ -1200,6 +1200,7 @@ class HighwaySimulator:
                 "front_center_gap": float("inf"),
                 "rear_center_gap": float("inf"),
                 "front_vehicle_id": None, "rear_vehicle_id": None,
+                "front_vehicle_uid": None, "rear_vehicle_uid": None,
                 "front_body_overlap": False, "rear_body_overlap": False,
                 "front_lane_corridor_overlap": False,
                 "rear_lane_corridor_overlap": False,
@@ -1279,20 +1280,31 @@ class HighwaySimulator:
                     <= ego_lateral_half_extent + other_lateral_half_extent
                 )
 
-                # Select the smallest signed bumper clearance among vehicles
-                # whose bodies actually enter this lane's lateral corridor.
+                # Only vehicles whose bodies laterally overlap this lane's
+                # projected ego path qualify. Reclassify front/rear from the
+                # current signed longitudinal displacement on every refresh.
+                if not lateral_body_overlap:
+                    continue
                 for key_side in candidate_sides:
                     key = (lane_id, key_side)
                     current = nearest[key]
-                    if current is None or physical_gap < current["physical_gap"]:
+                    is_closer = (
+                        current is None
+                        or abs(center_gap) < abs(current["center_gap"])
+                    )
+                    if is_closer:
+                        traffic_uid = getattr(
+                            other, "_arood_traffic_uid", f"vehicle-{id(other)}"
+                        )
                         nearest[key] = {
                             "physical_gap": float(physical_gap),
                             "center_gap": float(center_gap),
                             "speed": float(other_speed),
                             "vehicle_id": id(other),
+                            "vehicle_uid": str(traffic_uid),
                             "body_overlap": bool(_oriented_vehicle_bodies_overlap(ego, other)),
                             "lane_corridor_overlap": True,
-                            "lateral_overlap": lateral_body_overlap,
+                            "lateral_overlap": True,
                         }
 
         def _ttc_from_gap(gap, closing_speed):
@@ -1329,6 +1341,7 @@ class HighwaySimulator:
                     "nearest_front_ttc": physical_ttc,
                     "front_center_gap": abs(float(neighbor["center_gap"])),
                     "front_vehicle_id": neighbor["vehicle_id"],
+                    "front_vehicle_uid": neighbor["vehicle_uid"],
                     "front_body_overlap": neighbor["body_overlap"],
                     "front_lane_corridor_overlap": neighbor["lane_corridor_overlap"],
                     "front_lateral_overlap": neighbor["lateral_overlap"],
@@ -1342,6 +1355,7 @@ class HighwaySimulator:
                     "rear_ttc_buffer": buffer_ttc,
                     "rear_center_gap": abs(float(neighbor["center_gap"])),
                     "rear_vehicle_id": neighbor["vehicle_id"],
+                    "rear_vehicle_uid": neighbor["vehicle_uid"],
                     "rear_body_overlap": neighbor["body_overlap"],
                     "rear_lane_corridor_overlap": neighbor["lane_corridor_overlap"],
                     "rear_lateral_overlap": neighbor["lateral_overlap"],
@@ -2662,10 +2676,20 @@ def _encode_ego_state(self, obs=None):
 
 
 def _get_edm_features_fixed_absolute_lane_order(self):
-    """Return 12 features in fixed order: lane 0, lane 1, lane 2."""
+    """Return 12 features in ego-relative order: LEFT, CURRENT, RIGHT.
+
+    Each lane contributes FRONT TTC/GAP then REAR TTC/GAP. Resolve absolute
+    lane IDs from the ego's current lane on every call.
+    """
     lane_metrics = self._min_ttc_by_lane()
+    ego_lane_id = int(self.env.unwrapped.vehicle.lane_index[2])
+    relative_lane_order = (
+        ("left", ego_lane_id + 1),
+        ("current", ego_lane_id),
+        ("right", ego_lane_id - 1),
+    )
     features = []
-    for lane_id in range(NUM_LANES):
+    for _role, lane_id in relative_lane_order:
         lane = lane_metrics.get(lane_id, {})
         for side in ("front", "rear"):
             gap_key = f"{side}_gap"
@@ -2692,10 +2716,35 @@ def _get_edm_features_fixed_absolute_lane_order(self):
     return result
 
 
-# Replace the legacy six-slot policy observation and relative-lane EDM ordering.
+def _get_edm_slot_assignments(self):
+    """Diagnostic identities and signed positions for the six live slots."""
+    metrics = self._min_ttc_by_lane()
+    ego_lane_id = int(self.env.unwrapped.vehicle.lane_index[2])
+    assignments = {}
+    for role, lane_id in (
+        ("left", ego_lane_id + 1),
+        ("current", ego_lane_id),
+        ("right", ego_lane_id - 1),
+    ):
+        lane = metrics.get(lane_id, {})
+        assignments[role] = {}
+        for side in ("front", "rear"):
+            center_gap = float(lane.get(f"{side}_center_gap", float("inf")))
+            assignments[role][side] = {
+                "lane_id": lane_id if 0 <= lane_id < NUM_LANES else None,
+                "vehicle_uid": lane.get(f"{side}_vehicle_uid"),
+                "relative_longitudinal_m": (
+                    center_gap if side == "front" else -center_gap
+                ) if np.isfinite(center_gap) else None,
+            }
+    return assignments
+
+
+# Actor and Critic receive identical, freshly selected ego-relative EDM slots.
 HighwaySimulator._encode_state = _encode_ego_state
 HighwaySimulator.get_critic_edm_features = _get_edm_features_fixed_absolute_lane_order
 HighwaySimulator.get_edm_features = _get_edm_features_fixed_absolute_lane_order
+HighwaySimulator.get_edm_slot_assignments = _get_edm_slot_assignments
 
 # Preserve the original ADT traffic manager and its boundary-only replenishment.
 HighwaySimulator._lane_index_for_id = lambda self, lane_id: (
@@ -2801,8 +2850,10 @@ def train(simulator, policy):
     }
     config_record.update({
         "architecture": "EDM_conditioned_shared_encoder_actor_critic",
-        "actor_input": "ego_state_plus_fixed_absolute_lane_order_12D_EDM",
-        "critic_input": "ego_state_plus_fixed_absolute_lane_order_12D_EDM",
+        "actor_input": "ego_state_plus_ego_relative_LEFT_CURRENT_RIGHT_12D_EDM",
+        "critic_input": "ego_state_plus_ego_relative_LEFT_CURRENT_RIGHT_12D_EDM",
+        "edm_slot_update": "reselect_nearest_front_and_rear_by_current_ego_relative_longitudinal_position_each_decision",
+        "edm_slot_identity_persistence": False,
         "actor_receives_edm": True,
         "critic_receives_edm": True,
         "edm_reward_shaping": False,
@@ -2822,6 +2873,7 @@ def train(simulator, policy):
         simulator._trace_episode = episode + 1
         state = simulator.reset(seed=SEED + episode)
         edm = simulator.get_edm_features()
+        edm_slots = simulator.get_edm_slot_assignments()
         record_episode_start(simulator, "edm_actor_critic", episode + 1, state)
 
         episode_return = 0.0
@@ -2841,6 +2893,9 @@ def train(simulator, policy):
             speed_before = float(ego.speed)
             road_s_before = float(simulator._road_longitudinal_position(ego))
             vehicles_before = snapshot_simulator_vehicles(simulator)
+            # Re-select all six neighbours from the ego's current position.
+            edm = simulator.get_edm_features()
+            edm_slots = simulator.get_edm_slot_assignments()
 
             sampled_action, action_aux = policy.act(
                 state, edm, current_lane, deterministic=False
@@ -2873,6 +2928,7 @@ def train(simulator, policy):
                 collision, speed_after, speed_change
             )
             next_edm = simulator.get_edm_features()
+            next_edm_slots = simulator.get_edm_slot_assignments()
 
             road_s_after = float(simulator._road_longitudinal_position(next_ego))
             transition_distance = max(0.0, road_s_after - road_s_before)
@@ -2907,6 +2963,8 @@ def train(simulator, policy):
                     "ego_state_after": np.asarray(next_state, dtype=np.float32).tolist(),
                     "edm_features_before": np.asarray(edm, dtype=np.float32).tolist(),
                     "edm_features_after": np.asarray(next_edm, dtype=np.float32).tolist(),
+                    "edm_slots_before": edm_slots,
+                    "edm_slots_after": next_edm_slots,
                     "vehicles_before": vehicles_before,
                     "vehicles_after": snapshot_simulator_vehicles(simulator),
                     "sampled_action": sampled_action.tolist(),
@@ -2920,7 +2978,7 @@ def train(simulator, policy):
                     "done": bool(done),
                 })
 
-            state, edm = next_state, next_edm
+            state, edm, edm_slots = next_state, next_edm, next_edm_slots
             if done:
                 break
 
