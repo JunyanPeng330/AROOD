@@ -16,7 +16,7 @@ from matplotlib.patches import Polygon
 # module would initialize PyTorch/simulator code and is unnecessary for playback.
 DEFAULT_ARCHIVE = "Q_EDM_AC/episode_trajectories.jsonl"
 DEFAULT_REPLAY_PATH = os.path.join("Q_EDM", "videos", "Q_8.gif")
-DEFAULT_PHASE = "pure_rl"
+DEFAULT_PHASE = "edm_actor_critic"
 DEFAULT_EPISODE = 67
 
 
@@ -115,11 +115,22 @@ def load_archive(path, strict=False):
     return records
 
 def grouped_episodes(records):
+    """Group both legacy and current Q_EDM trajectory schemas.
+
+    Current Q_EDM transition records carry run_id/phase/episode_number but
+    omit episode_key. Reconstruct the same deterministic key used by the
+    corresponding episode_start record.
+    """
     episodes = OrderedDict()
     for record in records:
         key = record.get("episode_key")
         if not key:
-            continue
+            run_id = record.get("run_id")
+            phase = record.get("phase")
+            episode_number = record.get("episode_number")
+            if run_id is None or phase is None or episode_number is None:
+                continue
+            key = f"{run_id}:{phase}:{int(episode_number)}"
         group = episodes.setdefault(key, {"start": None, "transitions": []})
         if record.get("record_type") == "episode_start":
             group["start"] = record
@@ -183,26 +194,50 @@ def build_frames(episode):
         "action": "INITIAL STATE",
         "target_lane": None,
         "reward": None,
+        "reward_components": {},
         "safety_info": {},
         "step_info": {},
         "state": start.get("initial_state"),
     }]
     for record in sorted(episode["transitions"], key=lambda x: int(x.get("step", 0))):
-        step_info = record.get("step_info") or {}
-        action = record.get("executed_high_level_action", [])
-        lane_action = "CHANGE" if len(action) > 1 and int(round(float(action[1]))) == 1 else "KEEP"
+        # Legacy records store an executed high-level action; current Q_EDM
+        # records store the Actor's relative lane choice as lane_action_delta.
+        if "lane_action_delta" in record:
+            lane_delta = int(record.get("lane_action_delta", 0))
+            lane_action = "CHANGE" if lane_delta != 0 else "KEEP"
+        else:
+            action = record.get("executed_high_level_action", [])
+            lane_action = (
+                "CHANGE"
+                if len(action) > 1 and int(round(float(action[1]))) == 1
+                else "KEEP"
+            )
+
+        collision = bool(record.get("collision", False))
+        step_info = dict(record.get("step_info") or {})
+        step_info.setdefault("collision", collision)
+        step_info.setdefault(
+            "lane_change_completed_instantly",
+            bool(record.get("lane_action_delta", 0)),
+        )
         frames.append({
             "step": int(record.get("step", len(frames))),
             "vehicles": record.get("vehicles_after", []),
             "action": lane_action,
-            "target_lane": record.get("selected_target_lane"),
+            "target_lane": record.get(
+                "selected_target_lane", record.get("target_lane")
+            ),
             "reward": record.get("reward"),
+            "reward_components": record.get("reward_components") or {},
             "safety_info": record.get("safety_info") or {},
             "step_info": step_info,
-            "state": record.get("state_after"),
+            "state": record.get("state_after", record.get("ego_state_after")),
         })
     if len(frames) == 1:
-        raise ValueError("This episode has no recorded transitions.")
+        raise ValueError(
+            "This episode has no recorded transitions. Check whether the "
+            "trajectory archive contains transition records for its run_id."
+        )
     return frames
 
 
@@ -390,11 +425,11 @@ def replay_episode(start, frames, playback_speed=1.0, save_path=DEFAULT_REPLAY_P
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Replay a Q_simplified.py recorded episode; no new environment or policy is created."
+        description="Replay a recorded Q_EDM training episode; no new environment or policy is created."
     )
     parser.add_argument("--archive", default=DEFAULT_ARCHIVE, help=f"JSONL archive (default: {DEFAULT_ARCHIVE}).")
     parser.add_argument("--phase", default=DEFAULT_PHASE,
-                        help=f"Recorded phase to replay (default: {DEFAULT_PHASE}; Q_simplified.py records online training as pure_rl).")
+                        help=f"Recorded phase to replay (default: {DEFAULT_PHASE}; Q_EDM.py records online training as edm_actor_critic).")
     parser.add_argument("--episode", type=int, default=DEFAULT_EPISODE, help="1-based episode number within the selected phase.")
     parser.add_argument("--run-id", default=None, help="Optional exact run_id; without it, the newest matching episode is used.")
     parser.add_argument("--speed", type=float, default=1.0, help="Playback speed multiplier (default: 1.0).")
@@ -415,7 +450,7 @@ def main():
     print(f"[REPLAY] archive: {os.path.abspath(args.archive)}")
     print(f"[REPLAY] episode key: {key}")
     print(f"[REPLAY] recorded frames: {len(frames)} (including initial state)")
-    print("[REPLAY] source: Q_simplified.py JSONL snapshots")
+    print("[REPLAY] source: Q_EDM.py JSONL snapshots")
     print("[REPLAY] policy inference: disabled; simulator stepping: disabled")
     replay_episode(start, frames, playback_speed=args.speed, save_path=args.save)
 
