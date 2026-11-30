@@ -382,6 +382,10 @@ SPEED_LIMIT_MPS = 40.0
 MAX_PHYSICAL_ACCELERATION_MPS2 = 5.0
 INSTANT_LANE_CHANGE_MODE = True
 LANE_CHANGE_PROCESSING_STEPS = 0        # Instant lane changes; no processing interval
+EGO_LANE_CHANGE_COOLDOWN_S = 1.0         # Prevent immediate reversal; lane changes remain instantaneous
+EGO_LANE_CHANGE_COOLDOWN_STEPS = max(
+    1, int(round(EGO_LANE_CHANGE_COOLDOWN_S * POLICY_FREQUENCY_HZ))
+)
 
 # --- Reward: actual environmental outcomes only; no EDM-derived terms ---
 COLLISION_PENALTY_MULTIPLIER = 10.0
@@ -421,7 +425,7 @@ MAX_SURROUNDING_TRAFFIC_VEHICLES = None
 TRAFFIC_TARGET_COUNT = None
 TRAFFIC_EXPECTED_REFERENCE_POPULATION = None
 TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE = 2
-TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE = 1
+TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE = 2
 TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE = 1
 MIN_INITIAL_GAP_M = 100.0
 MIN_INSERTION_GAP_M = 200.0
@@ -1096,6 +1100,7 @@ class HighwaySimulator:
         self._current_lane_request_trace_id = None
         self._lane_change_timeout_logged = False
         self._lane_change_stable_steps = 0
+        self._ego_lane_change_cooldown_steps = 0
 
         self.state = self._encode_state(obs)
         if self.state.shape != (STATE_DIM,) or not np.all(np.isfinite(self.state)):
@@ -1552,6 +1557,13 @@ class HighwaySimulator:
         # active, the sampled lane action is ignored; longitudinal acceleration
         # continues to be controlled by the Actor on every decision.
         lane_change_progress_steps_this_step = 0
+        ego_lane_change_cooldown_active = bool(
+            getattr(self, "_ego_lane_change_cooldown_steps", 0) > 0
+        )
+        if ego_lane_change_cooldown_active:
+            self._ego_lane_change_cooldown_steps = max(
+                0, int(self._ego_lane_change_cooldown_steps) - 1
+            )
         lane_action_ignored_during_processing = bool(
             not INSTANT_LANE_CHANGE_MODE and self._lane_change_active
         )
@@ -1636,6 +1648,17 @@ class HighwaySimulator:
                 self._lane_change_target_index = None
                 self._lane_change_progress_steps = 0
                 print("[LANE CHANGE PROGRESSION ERROR]", lane_rejection_reason)
+        elif (
+            lane_action_id == 1
+            and requested_target_lane_id != source_lane_id
+            and ego_lane_change_cooldown_active
+        ):
+            lane_action_id = 0
+            lane_name = "KEEP"
+            action[1] = 0.0
+            lane_rejection_reason = "ego_lane_change_cooldown"
+            safety_info["lane_change_blocked"] = True
+            safety_info["lane_change_rejection_reason"] = lane_rejection_reason
         elif lane_action_id == 1 and requested_target_lane_id != source_lane_id:
             # Instant-change feasibility: require physical clearance plus a
             # one-policy-interval buffer for current closing motion.
@@ -1746,6 +1769,9 @@ class HighwaySimulator:
                         self.target_lane = target_lane
                         lane_changed = True
                         lane_change_completed = True
+                        self._ego_lane_change_cooldown_steps = int(
+                            EGO_LANE_CHANGE_COOLDOWN_STEPS
+                        )
                         lane_name = "CHANGE_COMPLETED"
                     else:
                         ego.lane_index = tuple(source_lane_index)
@@ -2231,6 +2257,42 @@ def _safe_spawn_position(self, lane_id, longitudinal, minimum_gap, enforce_cross
     return True
 
 
+def _is_qualifying_front_vehicle(self, vehicle, ego_s=None):
+    """Whether a vehicle currently contributes to the slower-front queue."""
+    ego = self.env.unwrapped.vehicle
+    if vehicle is ego or bool(getattr(vehicle, "crashed", False)):
+        return False
+    if ego_s is None:
+        ego_s = _road_s(self, ego)
+    try:
+        return bool(
+            _road_s(self, vehicle) > float(ego_s)
+            and float(vehicle.speed) < SPEED_LIMIT_MPS
+            and float(getattr(
+                vehicle, "_arood_desired_speed", TRAFFIC_REAR_MAX_SPEED_MPS
+            )) < SPEED_LIMIT_MPS
+        )
+    except (AttributeError, TypeError, ValueError, IndexError):
+        return False
+
+
+def _front_vehicle_counts_by_lane(self):
+    """Count qualifying slower front vehicles independently in each lane."""
+    ego = self.env.unwrapped.vehicle
+    ego_s = _road_s(self, ego)
+    counts = {lane_id: 0 for lane_id in range(NUM_LANES)}
+    for vehicle in list(self.env.unwrapped.road.vehicles):
+        if not _is_qualifying_front_vehicle(self, vehicle, ego_s):
+            continue
+        try:
+            lane_id = int(vehicle.lane_index[2])
+        except (AttributeError, TypeError, ValueError, IndexError):
+            continue
+        if lane_id in counts:
+            counts[lane_id] += 1
+    return counts
+
+
 def _initialize_continuous_traffic(self):
     """Create staggered front queues in all lanes without a population cap.
 
@@ -2421,6 +2483,16 @@ def _adt_try_lane_change(self, vehicle):
 
     current_lane = int(vehicle.lane_index[2])
     current_s = _road_s(self, vehicle)
+
+    # Background overtaking must not drain a lane below the required front
+    # queue. Vehicles may still change lanes when their source lane has surplus.
+    if _is_qualifying_front_vehicle(
+        self, vehicle, _road_s(self, self.env.unwrapped.vehicle)
+    ):
+        source_front_counts = _front_vehicle_counts_by_lane(self)
+        if source_front_counts.get(current_lane, 0) <= TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE:
+            return False
+
     current_front = None
     current_front_gap = float("inf")
     for other in _traffic_in_lane(self, current_lane, exclude=vehicle):
@@ -2539,7 +2611,7 @@ def _adt_slot_diagnostics(self, slots):
     self._adt_last_slot_uids = current
 
 
-def _spawn_boundary_replacement(self, side):
+def _spawn_boundary_replacement(self, side, target_lane_id=None):
     """Spawn an uncapped replacement at the matching distant road boundary.
 
     Front exits are replaced at the distant front boundary, preferring the
@@ -2571,7 +2643,13 @@ def _spawn_boundary_replacement(self, side):
         except (AttributeError, TypeError, ValueError, IndexError):
             continue
 
-    lane_order = sorted(range(NUM_LANES), key=lambda lane: (side_counts[lane], lane))
+    if target_lane_id is not None:
+        target_lane_id = int(target_lane_id)
+        if target_lane_id not in range(NUM_LANES):
+            raise ValueError(f"Invalid target lane for traffic replacement: {target_lane_id}")
+        lane_order = [target_lane_id]
+    else:
+        lane_order = sorted(range(NUM_LANES), key=lambda lane: (side_counts[lane], lane))
     side_speed_max = (
         TRAFFIC_MAX_SPEED_MPS if side == "front" else TRAFFIC_REAR_MAX_SPEED_MPS
     )
@@ -2653,46 +2731,22 @@ def _maintain_continuous_traffic(self):
     road.vehicles = kept
     self._traffic_removal_count += removed
 
-    # Restore the experiment's defining invariant: every lane retains at
-    # least one slower front vehicle. New vehicles are created only at the
-    # distant front boundary and enter the visible region through normal motion.
-    front_counts = {lane: 0 for lane in range(NUM_LANES)}
-    for vehicle in road.vehicles:
-        if vehicle is ego:
-            continue
-        try:
-            lane_id = int(vehicle.lane_index[2])
-            is_slower_front = (
-                _road_s(self, vehicle) > ego_s
-                and float(vehicle.speed) < SPEED_LIMIT_MPS
-                and float(getattr(vehicle, "_arood_desired_speed", TRAFFIC_REAR_MAX_SPEED_MPS))
-                    < SPEED_LIMIT_MPS
-            )
-            if lane_id in front_counts and is_slower_front:
-                front_counts[lane_id] += 1
-        except (AttributeError, TypeError, ValueError, IndexError):
-            continue
-
+    # Maintain the configured minimum independently in each lane. A
+    # replacement for lane 1 must never be diverted into lane 0 merely because
+    # lane 0 has fewer vehicles overall. New traffic enters only at the distant
+    # front boundary and moves naturally toward the ego.
+    front_counts = _front_vehicle_counts_by_lane(self)
     for lane_id in range(NUM_LANES):
+        attempts = 0
         while front_counts[lane_id] < TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE:
-            if not _spawn_boundary_replacement(self, "front"):
+            attempts += 1
+            if attempts > TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE + 2:
                 break
-            front_counts = {lane: 0 for lane in range(NUM_LANES)}
-            for vehicle in road.vehicles:
-                if vehicle is ego:
-                    continue
-                try:
-                    lane = int(vehicle.lane_index[2])
-                    is_slower_front = (
-                        _road_s(self, vehicle) > ego_s
-                        and float(vehicle.speed) < SPEED_LIMIT_MPS
-                        and float(getattr(vehicle, "_arood_desired_speed", TRAFFIC_REAR_MAX_SPEED_MPS))
-                            < SPEED_LIMIT_MPS
-                    )
-                    if lane in front_counts and is_slower_front:
-                        front_counts[lane] += 1
-                except (AttributeError, TypeError, ValueError, IndexError):
-                    continue
+            if not _spawn_boundary_replacement(
+                self, "front", target_lane_id=lane_id
+            ):
+                break
+            front_counts = _front_vehicle_counts_by_lane(self)
 
     # Rear-side exits are replenished normally, independently of front coverage.
     while self._traffic_pending_replacements_by_side["rear"] > 0:
@@ -2744,22 +2798,14 @@ def _assert_continuous_traffic_invariant(self, where):
     if any(int(v.lane_index[2]) not in range(NUM_LANES) for v in vehicles):
         raise RuntimeError(f"Background vehicle has an invalid lane at {where}.")
 
-    ego_s = _road_s(self, ego)
-    front_counts = {lane: 0 for lane in range(NUM_LANES)}
     for vehicle in vehicles:
-        relative_s = _road_s(self, vehicle) - ego_s
+        relative_s = _road_s(self, vehicle) - _road_s(self, ego)
         if relative_s > TRAFFIC_FRONT_RECYCLE_BOUNDARY_M + 1e-6:
             raise RuntimeError(f"Vehicle beyond front recycling boundary at {where}.")
         if relative_s < -TRAFFIC_REAR_RECYCLE_BOUNDARY_M - 1e-6:
             raise RuntimeError(f"Vehicle beyond rear recycling boundary at {where}.")
-        if (
-            relative_s > 0.0
-            and float(vehicle.speed) < SPEED_LIMIT_MPS
-            and float(getattr(vehicle, "_arood_desired_speed", TRAFFIC_REAR_MAX_SPEED_MPS))
-                < SPEED_LIMIT_MPS
-        ):
-            front_counts[int(vehicle.lane_index[2])] += 1
 
+    front_counts = _front_vehicle_counts_by_lane(self)
     missing_lanes = [
         lane for lane, count in front_counts.items()
         if count < TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE
@@ -3178,6 +3224,8 @@ def train(simulator, policy):
         "lane_change_processing_steps": 0,
         "lane_change_processing_duration_s": 0.0,
         "new_lane_change_requests_blocked_during_active_manoeuvre": False,
+        "ego_lane_change_cooldown_s": EGO_LANE_CHANGE_COOLDOWN_S,
+        "ego_lane_change_cooldown_steps": EGO_LANE_CHANGE_COOLDOWN_STEPS,
         "collision_detection": "native_HighwayEnv_vehicle_body_geometry",
         "traffic_environment_source": "custom continuous ADT traffic manager on HighwayEnv road; recycled at every physical Road.step",
     })
