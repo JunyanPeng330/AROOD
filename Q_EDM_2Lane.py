@@ -2887,19 +2887,25 @@ HighwaySimulator._encode_state = _encode_ego_state
 HighwaySimulator.get_critic_edm_features = _get_edm_features_fixed_absolute_lane_order
 HighwaySimulator.get_edm_features = _get_edm_features_fixed_absolute_lane_order
 
-# Native HighwayEnv traffic is authoritative. Legacy ADT helpers above are not
-# installed or invoked by this experiment.
-HighwaySimulator._install_simulator_rate_traffic_maintenance = lambda self: None
-HighwaySimulator._initialize_continuous_traffic = lambda self: None
-HighwaySimulator._maintain_continuous_traffic = lambda self: {"population": len(self.env.unwrapped.road.vehicles) - 1}
-HighwaySimulator._assert_continuous_traffic_invariant = lambda self, where: None
-HighwaySimulator._sanitize_all_traffic_speeds = lambda self, where: None
+# Restore the previous custom ADT traffic manager on the two-lane road.
+# These bindings are essential: without them reset() silently creates no traffic.
+HighwaySimulator._install_simulator_rate_traffic_maintenance = (
+    HighwaySimulator._install_simulator_rate_traffic_maintenance
+)
+HighwaySimulator._initialize_continuous_traffic = _initialize_continuous_traffic
+HighwaySimulator._maintain_continuous_traffic = _maintain_continuous_traffic
+HighwaySimulator._assert_continuous_traffic_invariant = _assert_continuous_traffic_invariant
+HighwaySimulator._sanitize_all_traffic_speeds = _sanitize_all_traffic_speeds
 HighwaySimulator._lane_index_for_id = lambda self, lane_id: (
     self.env.unwrapped.vehicle.lane_index[0],
     self.env.unwrapped.vehicle.lane_index[1],
     int(lane_id),
 )
 HighwaySimulator._road_longitudinal_position = _road_s
+HighwaySimulator.adt_vehicle_acceleration = _adt_vehicle_acceleration
+HighwaySimulator.adt_try_lane_change = _adt_try_lane_change
+HighwaySimulator.adt_slot_diagnostics = _adt_slot_diagnostics
+HighwaySimulator.idm_acceleration = _idm_acceleration
 
 
 def create_highway_simulator(render_mode=None):
