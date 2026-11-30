@@ -1916,8 +1916,8 @@ class HighwaySimulator:
                   f"speed={speed_after:.3f}")
 
         self.step_count += 1
-        # Native traffic updates run inside each 15 Hz Road.step(), rather
-        # than once per 1 Hz policy decision.
+        # ADT traffic control and population maintenance run inside each
+        # physical Road.step(), aligned with the restored 5 Hz policy clock.
         obs = base_env.observation_type.observe()
         next_state = self._encode_state(obs)
         self._assert_continuous_traffic_invariant("lane_change_processing_step")
