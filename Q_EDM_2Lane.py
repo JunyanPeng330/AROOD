@@ -364,7 +364,7 @@ SEED = 42
 # --- Training ---
 NUM_ONLINE_EPISODES = 100
 MAX_EPISODE_STEPS = 800                 # RL decisions per episode
-GAMMA = 0.99                             # Discount per 1-second policy decision
+GAMMA = 0.997991952                       # Equivalent to 0.99 per second at 5 Hz
 N_STEP_RETURN = 10                       # Multi-step return horizon in policy decisions
 POLICY_LR = 3e-4
 HIDDEN_DIM = 128
@@ -375,7 +375,7 @@ CHECKPOINT_INTERVAL_EPISODES = 10
 
 # --- Simulator and policy timing ---
 SIMULATION_FREQUENCY_HZ = 5            # Restored physical simulator frequency
-POLICY_FREQUENCY_HZ = 5                 # One policy decision per second
+POLICY_FREQUENCY_HZ = 5                 # Five policy decisions per second
 NUM_LANES = 2
 SPEED_LIMIT_MPS = 40.0
 MAX_PHYSICAL_ACCELERATION_MPS2 = 5.0
@@ -931,7 +931,7 @@ class EDMActorCritic(nn.Module):
 
 
 class HighwaySimulator:
-    """Highway-env wrapper with native traffic and four nearest-vehicle EDM slots (front/rear in each lane).
+    """Highway-env wrapper with managed ADT traffic and four two-lane EDM slots (front/rear per lane).
 
     The Actor observation contains the ego state. Fixed-order TTC/GAP features
     are exposed separately and concatenated with ego state for Actor and Critic.
@@ -1111,12 +1111,9 @@ class HighwaySimulator:
         )
         return self.state.copy()
 
-    # Native HighwayEnv owns traffic creation and evolution. Legacy ADT hooks
-    # are retained only for compatibility and are replaced with no-ops below.
     # All vehicles are projected onto the same reference lane coordinate.
-    # In highway-v0, the three lanes share the same road segment and longitudinal
-    # axis; using one reference lane avoids comparing independently projected s
-    # values from different lane geometries.
+    # The two highway lanes share the same longitudinal road axis; using one
+    # reference lane avoids comparing independently projected s coordinates.
     def _lane_longitudinal_position(self, vehicle, lane_index):
         lane = self.env.unwrapped.road.network.get_lane(lane_index)
         longitudinal, _ = lane.local_coordinates(np.asarray(vehicle.position, dtype=float))
@@ -3142,8 +3139,8 @@ def train(simulator, policy):
         "learning_update": "online_n_step_actor_critic",
         "n_step_return_horizon": int(N_STEP_RETURN),
         "collision_penalty": float(COLLISION_PENALTY_MULTIPLIER),
-        "actor_input": "ego_state_plus_fixed_absolute_lane_order_8D_EDM",
-        "critic_input": "ego_state_plus_fixed_absolute_lane_order_8D_EDM",
+        "actor_input": "5D_ego_state_plus_fixed_absolute_lane_order_8D_EDM",
+        "critic_input": "5D_ego_state_plus_fixed_absolute_lane_order_8D_EDM",
         "actor_receives_edm": True,
         "critic_receives_edm": True,
         "edm_reward_shaping": False,
