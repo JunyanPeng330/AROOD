@@ -3,8 +3,7 @@ Q_EDM_ActorCritic.py
 
 New AROOD 10-step Actor-Critic experiment:
 - Restores the previous continuous ADT-managed HighwayEnv simulator on a two-lane road.
-  diagnostics/Q_criticEDM.py.
-- Replaces six raw surrounding-vehicle policy slots with a 6D ego state.
+- Uses a compact 5D ego state and an 8D fixed-order two-lane EDM representation.
 - Builds a fixed-order 8D EDM representation (two absolute lanes x
   front/rear TTC-to-clearance and physical bumper GAP).
 - Supplies the identical [ego state, EDM] representation to Actor and Critic.
@@ -346,9 +345,9 @@ def _vehicle_overlaps_lane_corridor(road, vehicle, lane_index):
 # ============================================================
 
 # --- Experiment identity and outputs ---
-EXPERIMENT_NAME = "AROOD_EDM_Native_2Lane_Instant"
-OUTPUT_DIR = "Q_EDM_Native_2Lane_Instant"
-MODEL_PATH = os.path.join("policy", "Q_EDM_Native_2Lane_Instant.pt")
+EXPERIMENT_NAME = "AROOD_EDM_ActorCritic_2Lane_Restored_ADT"
+OUTPUT_DIR = "Q_EDM_2Lane_Restored_ADT"
+MODEL_PATH = os.path.join("policy", "Q_EDM_2Lane_Restored_ADT.pt")
 reward_path = os.path.join(OUTPUT_DIR, "training_return.png")
 METRICS_CSV_PATH = os.path.join(OUTPUT_DIR, "training_metrics.csv")
 METRICS_JSONL_PATH = os.path.join(OUTPUT_DIR, "training_metrics.jsonl")
