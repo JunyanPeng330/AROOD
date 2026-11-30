@@ -1580,14 +1580,30 @@ class HighwaySimulator:
         # Do not replace the policy's acceleration with a hand-designed
         # speed-match/emergency-braking action. The simulator's vehicle dynamics
         # and action bounds determine the resulting motion.
-        acceleration = float(np.clip(acceleration, -1.0, 1.0))
-        speed_before = float(ego.speed)
+        acceleration_requested = float(np.clip(acceleration, -1.0, 1.0))
+        speed_before = max(0.0, float(ego.speed))
         lane_before_env_update = int(ego.lane_index[2])
         position_before_env_update = np.asarray(ego.position, dtype=np.float64).copy()
         policy_dt = 1.0 / float(base_env.config["policy_frequency"])
-        # Steering is deliberately zero. The adapter advances lateral position
-        # by one interpolation increment per policy decision; the native
-        # simulator remains responsible for longitudinal vehicle dynamics.
+
+        # ContinuousAction maps the normalised longitudinal command to the
+        # configured physical acceleration range. Limit braking so that a
+        # constant command held for this complete policy interval cannot drive
+        # ego speed below zero. This is a physical actuator constraint, not a
+        # learned action replacement or a speed reward.
+        acceleration_low, acceleration_high = base_env.config["action"]["acceleration_range"]
+        max_braking_mps2 = abs(float(acceleration_low))
+        if max_braking_mps2 <= 0.0:
+            raise RuntimeError("ContinuousAction has an invalid braking range.")
+        minimum_normalized_acceleration = max(
+            -1.0,
+            -speed_before / (max_braking_mps2 * max(policy_dt, 1e-9)),
+        )
+        acceleration = float(np.clip(
+            acceleration_requested,
+            minimum_normalized_acceleration,
+            1.0,
+        ))
         physical_action = np.asarray([acceleration, 0.0], dtype=np.float32)
 
         # Sanitize the complete background population before the native update,
@@ -1714,6 +1730,10 @@ class HighwaySimulator:
             "collision_vehicle_snapshot_after_native_step": post_native_collision_snapshot,
             "truncated": bool(truncated),
             "env_reward": float(env_reward),
+            "ego_speed_before_mps": float(speed_before),
+            "requested_normalized_acceleration": float(acceleration_requested),
+            "executed_normalized_acceleration": float(acceleration),
+            "braking_limited_by_nonnegative_speed": bool(acceleration < acceleration_requested - 1e-8),
             "lane_action_id": lane_action_id,
             "lane_action_index": lane_action_id,
             "lane_action_delta": (int(requested_target_lane_id - source_lane_id) if lane_changed else 0),
@@ -3024,6 +3044,10 @@ def train(simulator, policy):
                     "lane_change_started": bool(info.get("lane_change_started", False)),
                     "lane_change_completed": bool(info.get("lane_change_completed", False)),
                     "lane_action_rejected": bool(info.get("lane_action_rejected", False)),
+                    "ego_speed_before_mps": float(info.get("ego_speed_before_mps", speed_before)),
+                    "requested_normalized_acceleration": float(info.get("requested_normalized_acceleration", acceleration)),
+                    "executed_normalized_acceleration": float(info.get("executed_normalized_acceleration", acceleration)),
+                    "braking_limited_by_nonnegative_speed": bool(info.get("braking_limited_by_nonnegative_speed", False)),
                     "lane_change_rejection_reason": info.get("lane_change_rejection_reason", "none"),
                     "lane_change_active": bool(info.get("lane_change_active", False)),
                     "lane_change_progress": float(info.get("lane_change_progress", 0.0)),
