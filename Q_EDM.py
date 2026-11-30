@@ -18,13 +18,13 @@ New AROOD baseline:
 This is a separate experiment file; Q_criticEDM.py is not modified.
 """
 
-"""I.py — consolidated AROOD hierarchical stochastic Actor-Critic experiment.
+"""Q_EDM.py — EDM-conditioned stochastic Actor-Critic experiment.
 
 Contains the HighwayEnv adapter, observation/EDM interpretation, physical
-adjacent-lane masks, hierarchical KEEP/CHANGE -> target-lane -> acceleration
-policy, one-step lane-change reward processing, reward construction, online
-Actor-Critic updates, and CSV/JSONL experiment logging. Instantaneous EDM TTC/GAP
-features condition the Critic only; they never veto or rewrite the learned action.
+adjacent-lane masks, hierarchical lane/acceleration policy, selected-lane
+predicted-collision-risk reward, online Actor-Critic updates, and experiment
+logging. Identical instantaneous EDM features condition Actor and Critic;
+the 3-second risk penalty is a learning signal, never an action veto or override.
 """
 
 # Research baseline; lane changes are represented as instantaneous transitions.
