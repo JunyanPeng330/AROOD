@@ -211,7 +211,7 @@ EDM_MISSING_VALUE = 1.1                 # Distinct from present/non-closing (1.0
 EDM_LANE_COUNT = NUM_LANES
 EDM_FEATURES_PER_LANE = 4                # front TTC, front GAP, rear TTC, rear GAP
 EDM_FEATURE_DIM = EDM_LANE_COUNT * EDM_FEATURES_PER_LANE
-EGO_STATE_DIM = 6                        # speed, acceleration, two-lane one-hot, reserved, episode progress
+EGO_STATE_DIM = 5                        # speed, acceleration, two-lane one-hot, episode progress
 STATE_DIM = EGO_STATE_DIM
 ACTION_DIM = 2                            # simulator adapter: [normalized acceleration, KEEP/CHANGE]
 
@@ -2606,7 +2606,6 @@ def _encode_ego_state(self, obs=None):
         np.clip(raw_acceleration / MAX_PHYSICAL_ACCELERATION_MPS2, -1.0, 1.0),
         float(lane_id == 0),
         float(lane_id == 1),
-        float(lane_id == 2),
         min(float(self.step_count) / max(1, self.max_steps), 1.0),
     ], dtype=np.float32)
     if state.shape != (EGO_STATE_DIM,) or not np.all(np.isfinite(state)):
@@ -2615,7 +2614,7 @@ def _encode_ego_state(self, obs=None):
 
 
 def _get_edm_features_fixed_absolute_lane_order(self):
-    """Return 12 features in fixed order: lane 0, lane 1, lane 2."""
+    """Return 8 features: front/rear TTC and bumper GAP for each of two lanes."""
     lane_metrics = self._min_ttc_by_lane()
     features = []
     for lane_id in range(NUM_LANES):
@@ -3024,6 +3023,8 @@ def train(simulator, policy):
                     "target_lane": target_lane,
                     "lane_change_started": bool(info.get("lane_change_started", False)),
                     "lane_change_completed": bool(info.get("lane_change_completed", False)),
+                    "lane_action_rejected": bool(info.get("lane_action_rejected", False)),
+                    "lane_change_rejection_reason": info.get("lane_change_rejection_reason", "none"),
                     "lane_change_active": bool(info.get("lane_change_active", False)),
                     "lane_change_progress": float(info.get("lane_change_progress", 0.0)),
                     "lane_change_progress_steps": int(info.get("lane_change_progress_steps", 0)),
