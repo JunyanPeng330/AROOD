@@ -1023,8 +1023,8 @@ class HighwaySimulator:
 
         #print("at the end of _encode_state(), the state becomes: ", state)
 
-        # EDM is excluded from the Actor observation and supplied separately
-        # to the Critic as instantaneous TTC/GAP features.
+        # Legacy encoder path; the final encoder binding below supplies EDM
+        # separately and identically to both Actor and Critic.
         return np.nan_to_num(state, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
 
 
@@ -1827,7 +1827,7 @@ class HighwaySimulator:
             "edm_pre_action_by_lane": edm_pre_action,
             "edm_pre_env_step_by_lane": edm_pre_env_step,
             "edm_post_step_by_lane": edm_post_step,
-            "edm_role": "instantaneous_ttc_and_bumper_gap_features_for_critic_only",
+            "edm_role": "instantaneous_ttc_and_bumper_gap_features_shared_by_actor_and_critic",
             "edm_action_intervention": False,
             "lane_before_action": int(lane_before_action),
             "vehicles_pre_env_step": vehicles_pre_env_step,
@@ -2055,12 +2055,11 @@ def _safe_spawn_position(self, lane_id, longitudinal, minimum_gap, enforce_cross
 
 
 def _initialize_continuous_traffic(self):
-    """Create staggered front queues in all lanes without a population cap.
+    """Create staggered front queues with two slower front vehicles per lane.
 
-    Four initial vehicles per lane are placed ahead of the ego at staggered
-    longitudinal offsets. Subsequent maintenance guarantees at least one
-    front vehicle in every lane. Rear-side traffic continues to use the normal
-    rear-boundary recycling path rather than being forced into the front queue.
+    Subsequent physical-step maintenance restores the two-vehicle front
+    coverage in every lane as the ego overtakes traffic. Rear-side traffic
+    continues through the ordinary rear-boundary recycling path.
     """
     env = self.env.unwrapped
     ego = env.vehicle
@@ -2675,7 +2674,7 @@ def _encode_ego_state(self, obs=None):
     return state
 
 
-def _get_edm_features_fixed_absolute_lane_order(self):
+def _get_edm_features_ego_relative_lane_order(self):
     """Return 12 features in ego-relative order: LEFT, CURRENT, RIGHT.
 
     Each lane contributes FRONT TTC/GAP then REAR TTC/GAP. Resolve absolute
@@ -2742,8 +2741,8 @@ def _get_edm_slot_assignments(self):
 
 # Actor and Critic receive identical, freshly selected ego-relative EDM slots.
 HighwaySimulator._encode_state = _encode_ego_state
-HighwaySimulator.get_critic_edm_features = _get_edm_features_fixed_absolute_lane_order
-HighwaySimulator.get_edm_features = _get_edm_features_fixed_absolute_lane_order
+HighwaySimulator.get_critic_edm_features = _get_edm_features_ego_relative_lane_order
+HighwaySimulator.get_edm_features = _get_edm_features_ego_relative_lane_order
 HighwaySimulator.get_edm_slot_assignments = _get_edm_slot_assignments
 
 # Preserve the original ADT traffic manager and its boundary-only replenishment.
