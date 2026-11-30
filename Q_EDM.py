@@ -1,7 +1,7 @@
 """
 Q_EDM_ActorCritic.py
 
-New AROOD 10-step Actor-Critic experiment:
+New AROOD baseline:
 - Preserves the continuous three-lane ADT efficiency-testing simulator from
   diagnostics/Q_criticEDM.py.
 - Replaces six raw surrounding-vehicle policy slots with a 6D ego state.
@@ -21,13 +21,12 @@ This is a separate experiment file; Q_criticEDM.py is not modified.
 
 Contains the HighwayEnv adapter, observation/EDM interpretation, physical
 adjacent-lane masks, hierarchical KEEP/CHANGE -> target-lane -> acceleration
-policy, n-step return processing, reward construction, online
-Actor-Critic updates, and CSV/JSONL experiment logging. EDM TTC/GAP features
-are measurements for the learning architecture, never action vetoes or overrides.
-Lane changes are executed over a configurable number of policy decisions.
+policy, one-step lane-change reward processing, reward construction, online
+Actor-Critic updates, and CSV/JSONL experiment logging. Instantaneous EDM TTC/GAP
+features condition the Critic only; they never veto or rewrite the learned action.
 """
 
-# Research baseline; lane changes use multi-step lateral interpolation.
+# Research baseline; lane changes are represented as instantaneous transitions.
 import torch.nn as nn
 from torch.optim import Adam
 import torch.nn.functional as F
@@ -351,9 +350,9 @@ def _vehicle_overlaps_lane_corridor(road, vehicle, lane_index):
 # ============================================================
 
 # --- Experiment identity and outputs ---
-EXPERIMENT_NAME = "AROOD_EDM_ActorCritic_10step_lanechange"
-OUTPUT_DIR = "Q_EDM_AC_10step_lanechange"
-MODEL_PATH = os.path.join("policy", "Q_EDM_AC_10step_lanechange.pt")
+EXPERIMENT_NAME = "AROOD_EDM_ActorCritic"
+OUTPUT_DIR = "Q_EDM_AC"
+MODEL_PATH = os.path.join("policy", "Q_EDM_AC.pt")
 reward_path = os.path.join(OUTPUT_DIR, "training_return.png")
 METRICS_CSV_PATH = os.path.join(OUTPUT_DIR, "training_metrics.csv")
 METRICS_JSONL_PATH = os.path.join(OUTPUT_DIR, "training_metrics.jsonl")
@@ -369,9 +368,8 @@ SEED = 42
 
 # --- Training ---
 NUM_ONLINE_EPISODES = 100
-MAX_EPISODE_STEPS = 800                 # RL decisions per episode
-GAMMA = 0.7                              # Discount per policy decision
-N_STEP_RETURN = 10                       # Multi-step return horizon in policy decisions
+MAX_EPISODE_STEPS = 1500                 # RL decisions per episode
+GAMMA = 0.9                              # Discount per policy decision
 POLICY_LR = 3e-4
 HIDDEN_DIM = 128
 VALUE_LOSS_WEIGHT = 0.5
@@ -385,11 +383,11 @@ POLICY_FREQUENCY_HZ = 5                 # Agent decisions per second
 NUM_LANES = 3
 SPEED_LIMIT_MPS = 40.0
 MAX_PHYSICAL_ACCELERATION_MPS2 = 5.0
-INSTANT_LANE_CHANGE_MODE = False
-LANE_CHANGE_PROCESSING_STEPS = 10       # 10 policy decisions = 2.0 s at 5 Hz
+INSTANT_LANE_CHANGE_MODE = True
+LANE_CHANGE_PROCESSING_STEPS = 0
 
 # --- Reward: actual environmental outcomes only; no EDM-derived terms ---
-COLLISION_PENALTY_MULTIPLIER = 10.0
+COLLISION_PENALTY_MULTIPLIER = 100.0
 ACCELERATION_REWARD_AT_OR_ABOVE_SPEED_LIMIT = 1.0
 SPEED_REWARD_ENABLED = False
 
@@ -425,7 +423,7 @@ TRAFFIC_REAR_SPAWN_MAX_M = TRAFFIC_REFERENCE_REAR_M + TRAFFIC_ENTRY_BUFFER_M
 MAX_SURROUNDING_TRAFFIC_VEHICLES = None
 TRAFFIC_TARGET_COUNT = None
 TRAFFIC_EXPECTED_REFERENCE_POPULATION = None
-TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE = 2
+TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE = 1
 TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE = 1
 TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE = 1
 MIN_INITIAL_GAP_M = 100.0
@@ -507,13 +505,6 @@ if MAX_EPISODE_STEPS <= 0 or NUM_ONLINE_EPISODES <= 0:
     raise ValueError("Episode counts and episode steps must be positive.")
 if not 0.0 < GAMMA <= 1.0:
     raise ValueError("GAMMA must be in (0, 1].")
-if not isinstance(N_STEP_RETURN, int) or N_STEP_RETURN < 1:
-    raise ValueError("N_STEP_RETURN must be a positive integer.")
-if not INSTANT_LANE_CHANGE_MODE and (
-    not isinstance(LANE_CHANGE_PROCESSING_STEPS, int)
-    or LANE_CHANGE_PROCESSING_STEPS < 1
-):
-    raise ValueError("LANE_CHANGE_PROCESSING_STEPS must be a positive integer when instant lane changes are disabled.")
 if not 0.0 < SPEED_LIMIT_MPS:
     raise ValueError("SPEED_LIMIT_MPS must be positive.")
 
@@ -781,16 +772,13 @@ def to_tensor(x):
 # ============================================================
 # 2. EDM-conditioned Actor-Critic
 # Both Actor and Critic receive the identical [ego state, 12 EDM features].
-# Lane actions are masked at physical road boundaries and locked to KEEP
-# while an already accepted multi-step lane change is being processed.
+# The only action mask is physical road-boundary validity.
 # ============================================================
 
-def build_actor_lane_mask(current_lane_id, lane_change_locked=False):
-    """Mask road-boundary actions and lock to KEEP during an active manoeuvre."""
+def build_actor_lane_mask(current_lane_id):
+    """Mask only lane changes that would leave the physical three-lane road."""
     current_lane_id = int(current_lane_id)
     # Categorical indices 0/1/2 mean LEFT/KEEP/RIGHT = lane delta -1/0/+1.
-    if lane_change_locked:
-        return np.asarray([False, True, False], dtype=np.bool_)
     return np.asarray([
         0 <= relative_lane_delta_to_absolute_lane(current_lane_id, -1) < NUM_LANES,
         True,
@@ -880,10 +868,9 @@ class EDMActorCritic(nn.Module):
         correction = torch.log(1.0 - torch.tanh(pre_tanh).pow(2) + 1e-6)
         return log_prob - correction
 
-    def act(self, ego_state, edm_features, current_lane_id, deterministic=False,
-            lane_change_locked=False):
+    def act(self, ego_state, edm_features, current_lane_id, deterministic=False):
         latent = self.latent(ego_state, edm_features)
-        valid_mask = build_actor_lane_mask(current_lane_id, lane_change_locked)
+        valid_mask = build_actor_lane_mask(current_lane_id)
         lane_dist = self.lane_distribution(latent, valid_mask)
         lane_index = (
             torch.argmax(lane_dist.logits, dim=-1)
@@ -907,15 +894,13 @@ class EDMActorCritic(nn.Module):
             "pre_tanh_acceleration": float(pre_tanh[0].detach().cpu().item()),
             "log_probability": float(log_prob[0].detach().cpu().item()),
             "valid_lane_action_mask": valid_mask.tolist(),
-            "lane_change_locked": bool(lane_change_locked),
         }
         return action, aux
 
     def evaluate_sample(self, ego_state, edm_features, current_lane_id,
-                        lane_action_index, pre_tanh_acceleration,
-                        include_lane_log_prob=True, lane_change_locked=False):
+                        lane_action_index, pre_tanh_acceleration):
         latent = self.latent(ego_state, edm_features)
-        lane_mask = build_actor_lane_mask(current_lane_id, lane_change_locked)
+        lane_mask = build_actor_lane_mask(current_lane_id)
         lane_dist = self.lane_distribution(latent, lane_mask)
         lane_index = torch.as_tensor(
             [int(lane_action_index)], dtype=torch.long, device=DEVICE
@@ -924,14 +909,10 @@ class EDMActorCritic(nn.Module):
         pre_tanh = torch.as_tensor(
             [float(pre_tanh_acceleration)], dtype=torch.float32, device=DEVICE
         )
-        acceleration_log_prob = self.squashed_log_probability(accel_dist, pre_tanh)
-        if include_lane_log_prob:
-            log_prob = lane_dist.log_prob(lane_index) + acceleration_log_prob
-        else:
-            # The lane action was unavailable because a previously accepted
-            # multi-step manoeuvre was still executing. Do not assign a policy
-            # gradient to an action that the simulator intentionally ignored.
-            log_prob = acceleration_log_prob
+        log_prob = (
+            lane_dist.log_prob(lane_index)
+            + self.squashed_log_probability(accel_dist, pre_tanh)
+        )
         value = self.critic_head(latent).squeeze(-1)
         return log_prob, value
 
@@ -939,8 +920,9 @@ class EDMActorCritic(nn.Module):
 class HighwaySimulator:
     """Highway-env wrapper with ADT traffic and six ego observation slots.
 
-    The Actor observation contains the ego state. Fixed-order TTC/GAP features
-    are exposed separately and concatenated with ego state for Actor and Critic.
+    The Actor observation contains vehicle kinematics and ego-relative context.
+    Instantaneous TTC/GAP features for current, left and right lane roles are
+    exposed separately through get_critic_edm_features() for the Critic only.
     """
 
     def __init__(self, state_dim=STATE_DIM, action_dim=ACTION_DIM,
@@ -1114,9 +1096,7 @@ class HighwaySimulator:
 
         self.target_lane_index = ego_vehicle.lane_index
         self._lane_change_source_index = None
-        self._lane_change_target_index = None
         self._lane_change_active = False
-        self._lane_change_progress_steps = 0
         self._lane_change_cooldown = 0
         self._lane_change_stats = {
             "requested": 0, "accepted": 0, "rejected": 0,
@@ -1132,13 +1112,6 @@ class HighwaySimulator:
         self._lane_change_stable_steps = 0
         self._lane_change_stats["aborted"] = 0
 
-        print(
-            "[EGO LANE-CHANGE PROCESSING]",
-            f"mode={'instantaneous' if INSTANT_LANE_CHANGE_MODE else 'multi_step'}",
-            f"processing_steps={LANE_CHANGE_PROCESSING_STEPS}",
-            f"duration_s={LANE_CHANGE_PROCESSING_STEPS * POLICY_STEP_DURATION_S:.2f}",
-            "new_lane_requests_locked_during_processing=True",
-        )
         print(
             "[TARGET LANE]",
             self.target_lane_index,
@@ -1578,227 +1551,108 @@ class HighwaySimulator:
         requested_target_lane_id = int(safety_info.get("executed_target_lane_id", safety_info.get("requested_target_lane_id", source_lane_id)))
 
         lane_changed = False
-        lane_change_started = False
-        lane_change_completed = False
-        lane_change_progress = 0.0
         lane_rejection_reason = safety_info.get("lane_change_rejection_reason", "none")
-        requested_lane_action_id = int(lane_action_id)
-        requested_target_lane_id = int(
-            safety_info.get(
-                "executed_target_lane_id",
-                safety_info.get("requested_target_lane_id", source_lane_id),
-            )
-        )
+        if lane_action_id == 1 and requested_target_lane_id != source_lane_id:
+            if not safety_info.get("lane_change_blocked", False):
+                try:
+                    source_lane_index = tuple(ego.lane_index)
+                    source_lane = base_env.road.network.get_lane(source_lane_index)
+                    longitudinal, _ = source_lane.local_coordinates(
+                        np.asarray(ego.position, dtype=float)
+                    )
+                    speed_before_lateral_snap = float(ego.speed)
+                    target_lane_index = (
+                        source_lane_index[0], source_lane_index[1], int(requested_target_lane_id)
+                    )
+                    target_lane = base_env.road.network.get_lane(target_lane_index)
 
-        # A manoeuvre is spread over several policy decisions. While it is
-        # active, the sampled lane action is ignored; longitudinal acceleration
-        # continues to be controlled by the Actor on every decision.
-        lane_change_progress_steps_this_step = 0
-        lane_action_ignored_during_processing = bool(
-            not INSTANT_LANE_CHANGE_MODE and self._lane_change_active
-        )
-        if not INSTANT_LANE_CHANGE_MODE and self._lane_change_active:
-            # Continue the already accepted manoeuvre regardless of the new
-            # lane action sampled by the Actor.
-            lane_action_id = 0
-            lane_name = "CHANGE_IN_PROGRESS"
-            action[1] = 0.0
-            try:
-                source_lane_index = tuple(self._lane_change_source_index)
-                target_lane_index = tuple(self._lane_change_target_index)
-                source_lane_id = int(source_lane_index[2])
-                requested_target_lane_id = int(target_lane_index[2])
-                source_lane = base_env.road.network.get_lane(source_lane_index)
-                target_lane = base_env.road.network.get_lane(target_lane_index)
-                longitudinal, _ = source_lane.local_coordinates(
-                    np.asarray(ego.position, dtype=float)
-                )
-                total_steps = int(LANE_CHANGE_PROCESSING_STEPS)
-                progress_steps = min(
-                    int(self._lane_change_progress_steps) + 1, total_steps
-                )
-                self._lane_change_progress_steps = progress_steps
-                lane_change_progress_steps_this_step = progress_steps
-                lane_change_progress = float(progress_steps) / float(total_steps)
-                source_position = np.asarray(
-                    source_lane.position(longitudinal, 0.0), dtype=float
-                )
-                target_position = np.asarray(
-                    target_lane.position(longitudinal, 0.0), dtype=float
-                )
-                ego.position = (
-                    (1.0 - lane_change_progress) * source_position
-                    + lane_change_progress * target_position
-                )
-                source_heading = float(source_lane.heading_at(longitudinal))
-                target_heading = float(target_lane.heading_at(longitudinal))
-                heading_delta = math.atan2(
-                    math.sin(target_heading - source_heading),
-                    math.cos(target_heading - source_heading),
-                )
-                ego.heading = float(source_heading + lane_change_progress * heading_delta)
-                if lane_change_progress >= 1.0:
+                    # Split the maneuver into independent dimensions:
+                    #   * longitudinal: preserve s and speed exactly at the instant
+                    #     of the lane decision; normal vehicle physics integrates
+                    #     acceleration and forward motion in env.step() below.
+                    #   * lateral: snap directly to the target lane centre now;
+                    #     there is no lateral interpolation or maneuver duration.
+                    # This changes the ego's lane occupancy before native physics,
+                    # so the normal collision geometry sees the destination lane.
+                    target_position = np.asarray(
+                        target_lane.position(longitudinal, 0.0), dtype=float
+                    )
+                    target_heading = float(target_lane.heading_at(longitudinal))
+                    ego.position = target_position
+                    ego.heading = target_heading
                     ego.lane_index = tuple(target_lane_index)
+
+                    # Verify that the lateral snap did not introduce a longitudinal
+                    # jump or alter speed. The subsequent env.step() is responsible
+                    # for all normal longitudinal integration.
+                    target_longitudinal_after_snap, target_lateral_after_snap = (
+                        target_lane.local_coordinates(np.asarray(ego.position, dtype=float))
+                    )
+                    longitudinal_snap_error_m = float(
+                        target_longitudinal_after_snap - longitudinal
+                    )
+                    speed_snap_error_mps = float(ego.speed) - speed_before_lateral_snap
+                    if abs(longitudinal_snap_error_m) > 1e-6 or abs(speed_snap_error_mps) > 1e-9:
+                        raise RuntimeError(
+                            "Instantaneous lateral lane-change altered longitudinal "
+                            f"state: ds={longitudinal_snap_error_m:.9g}m, "
+                            f"dV={speed_snap_error_mps:.9g}m/s"
+                        )
+
+                    # ControlledVehicle implementations may also maintain an
+                    # internal target_lane_index. Synchronize it when present so
+                    # the next native vehicle update cannot follow a stale target.
                     if hasattr(ego, "target_lane_index"):
                         ego.target_lane_index = tuple(target_lane_index)
+
                     self.target_lane_index = tuple(target_lane_index)
                     self.target_lane = target_lane
+                    self._lane_change_active = False
+                    self._lane_change_source_index = None
+                    self._lane_change_started_step = None
+                    self._lane_change_stable_steps = 0
+                    self._lane_change_cooldown = 0
+                    self._active_lane_maneuver_id = None
+                    self._active_lane_request_trace_id = None
                     lane_changed = True
-                    lane_change_completed = True
-                    lane_name = "CHANGE_COMPLETED"
                     stats = getattr(self, "_lane_change_stats", None)
                     if stats is not None:
                         stats["completed"] = int(stats.get("completed", 0)) + 1
                         direction = "LEFT" if requested_target_lane_id > source_lane_id else "RIGHT"
-                        stats["completed_" + direction] = int(
-                            stats.get("completed_" + direction, 0)
-                        ) + 1
-                else:
-                    ego.lane_index = tuple(source_lane_index)
-                    lane_name = "CHANGE_IN_PROGRESS"
-                write_diagnostic_event(
-                    "lane_change_processing_step", self,
-                    source_lane=source_lane_id,
-                    target_lane=requested_target_lane_id,
-                    started=False,
-                    completed=bool(lane_change_completed),
-                    progress_steps=int(progress_steps),
-                    total_processing_steps=int(total_steps),
-                    progress=float(lane_change_progress),
-                    lateral_transition="linear_world_position_interpolation",
-                    request_id=getattr(self, "_active_lane_request_trace_id", None),
-                )
-            except (KeyError, IndexError, TypeError, ValueError) as exc:
-                lane_action_id = 0
-                lane_name = "KEEP"
-                action[1] = 0.0
-                lane_rejection_reason = "lane_change_progress_error:" + str(exc)
-                self._lane_change_active = False
-                self._lane_change_source_index = None
-                self._lane_change_target_index = None
-                self._lane_change_progress_steps = 0
-                print("[LANE CHANGE PROGRESSION ERROR]", lane_rejection_reason)
-        elif lane_action_id == 1 and requested_target_lane_id != source_lane_id:
-            if safety_info.get("lane_change_blocked", False):
-                lane_action_id = 0
-                lane_name = "KEEP"
-                action[1] = 0.0
-            else:
-                try:
-                    source_lane_index = tuple(ego.lane_index)
-                    target_lane_index = (
-                        source_lane_index[0], source_lane_index[1], int(requested_target_lane_id)
-                    )
-                    source_lane = base_env.road.network.get_lane(source_lane_index)
-                    target_lane = base_env.road.network.get_lane(target_lane_index)
-                    longitudinal, _ = source_lane.local_coordinates(
-                        np.asarray(ego.position, dtype=float)
-                    )
-
-                    if INSTANT_LANE_CHANGE_MODE:
-                        progress_steps = 1
-                        total_steps = 1
-                    else:
-                        progress_steps = 1
-                        total_steps = int(LANE_CHANGE_PROCESSING_STEPS)
-                        self._lane_change_source_index = source_lane_index
-                        self._lane_change_target_index = target_lane_index
-                        self._lane_change_active = True
-                        self._lane_change_progress_steps = 0
-                        self._lane_change_started_step = int(self.step_count + 1)
-                        self._lane_change_timeout_logged = False
-                        lane_change_started = True
-                        stats = getattr(self, "_lane_change_stats", None)
-                        if stats is not None:
-                            stats["requested"] = int(stats.get("requested", 0)) + 1
-                            stats["accepted"] = int(stats.get("accepted", 0)) + 1
-                            stats["started"] = int(stats.get("started", 0)) + 1
-
-                    # Interpolate the ego's actual world position between the
-                    # source and destination lane centre lines. Collision checks
-                    # therefore see the vehicle occupying the intermediate
-                    # physical space during the manoeuvre, not an instantaneous
-                    # lane teleport.
-                    self._lane_change_progress_steps = int(progress_steps)
-                    lane_change_progress_steps_this_step = int(progress_steps)
-                    lane_change_progress = float(progress_steps) / float(total_steps)
-                    source_position = np.asarray(
-                        source_lane.position(longitudinal, 0.0), dtype=float
-                    )
-                    target_position = np.asarray(
-                        target_lane.position(longitudinal, 0.0), dtype=float
-                    )
-                    interpolated_position = (
-                        (1.0 - lane_change_progress) * source_position
-                        + lane_change_progress * target_position
-                    )
-                    source_heading = float(source_lane.heading_at(longitudinal))
-                    target_heading = float(target_lane.heading_at(longitudinal))
-                    heading_delta = math.atan2(
-                        math.sin(target_heading - source_heading),
-                        math.cos(target_heading - source_heading),
-                    )
-                    interpolated_heading = source_heading + lane_change_progress * heading_delta
-                    ego.position = interpolated_position
-                    ego.heading = float(interpolated_heading)
-
-                    # Keep the logical lane at the source until the lateral
-                    # manoeuvre reaches its destination. The active source and
-                    # target are both included in EDM's descriptive lane context.
-                    if lane_change_progress >= 1.0:
-                        ego.lane_index = tuple(target_lane_index)
-                        if hasattr(ego, "target_lane_index"):
-                            ego.target_lane_index = tuple(target_lane_index)
-                        self.target_lane_index = tuple(target_lane_index)
-                        self.target_lane = target_lane
-                        lane_changed = True
-                        lane_change_completed = True
-                        lane_name = "CHANGE_COMPLETED"
-                    else:
-                        ego.lane_index = tuple(source_lane_index)
-                        self.target_lane_index = tuple(target_lane_index)
-                        self.target_lane = target_lane
-                        lane_name = "CHANGE_STARTED" if lane_change_started else "CHANGE_IN_PROGRESS"
-
-                    lane_action_id = 1
-                    stats = getattr(self, "_lane_change_stats", None)
-                    if lane_change_completed and stats is not None:
-                        stats["completed"] = int(stats.get("completed", 0)) + 1
-                        direction = "LEFT" if requested_target_lane_id > source_lane_id else "RIGHT"
-                        stats["completed_" + direction] = int(
-                            stats.get("completed_" + direction, 0)
-                        ) + 1
+                        stats["completed_" + direction] = int(stats.get("completed_" + direction, 0)) + 1
                     write_diagnostic_event(
-                        "lane_change_processing_step", self,
+                        "instant_lane_change", self,
                         source_lane=source_lane_id,
                         target_lane=int(requested_target_lane_id),
                         direction="LEFT" if requested_target_lane_id > source_lane_id else "RIGHT",
-                        started=bool(lane_change_started),
-                        completed=bool(lane_change_completed),
-                        progress_steps=int(progress_steps),
-                        total_processing_steps=int(total_steps),
-                        progress=float(lane_change_progress),
-                        lateral_transition="linear_world_position_interpolation",
+                        outcome="COMPLETED_INSTANTLY",
+                        longitudinal_position=float(longitudinal),
+                        longitudinal_snap_error_m=float(longitudinal_snap_error_m),
+                        lateral_position_after_snap_m=float(target_lateral_after_snap),
+                        speed_before_lateral_snap_mps=float(speed_before_lateral_snap),
+                        speed_snap_error_mps=float(speed_snap_error_mps),
+                        lateral_transition="instantaneous",
+                        longitudinal_dynamics="normal_simulator_integration",
                         request_id=safety_info.get("lane_request_trace_id"),
                     )
                 except (KeyError, IndexError, TypeError, ValueError) as exc:
                     lane_action_id = 0
                     lane_name = "KEEP"
                     action[1] = 0.0
-                    lane_rejection_reason = "lane_change_target_error:" + str(exc)
+                    lane_rejection_reason = "instant_target_lane_error:" + str(exc)
                     safety_info["lane_change_rejection_reason"] = lane_rejection_reason
                     safety_info["lane_change_blocked"] = True
-                    self._lane_change_active = False
-                    self._lane_change_source_index = None
-                    self._lane_change_target_index = None
-                    self._lane_change_progress_steps = 0
-                    print("[LANE CHANGE ERROR]", lane_rejection_reason)
-        elif lane_action_id == 1:
-            # A CHANGE request without a distinct, valid target cannot start.
+                    print("[INSTANT LANE CHANGE ERROR]", lane_rejection_reason)
+            else:
+                lane_action_id = 0
+                lane_name = "KEEP"
+                action[1] = 0.0
+        elif lane_action_id in (1, 2):
+            # A lane-change action without a selected safe target fails closed.
             lane_action_id = 0
             lane_name = "KEEP"
             action[1] = 0.0
-            lane_rejection_reason = "change_action_missing_or_invalid_target"
+            lane_rejection_reason = "change_action_missing_safe_target"
             safety_info["lane_change_rejection_reason"] = lane_rejection_reason
             safety_info["lane_change_blocked"] = True
 
@@ -1810,9 +1664,9 @@ class HighwaySimulator:
         lane_before_env_update = int(ego.lane_index[2])
         position_before_env_update = np.asarray(ego.position, dtype=np.float64).copy()
         policy_dt = 1.0 / float(base_env.config["policy_frequency"])
-        # Steering is deliberately zero. The adapter advances lateral position
-        # by one interpolation increment per policy decision; the native
-        # simulator remains responsible for longitudinal vehicle dynamics.
+        # Steering is deliberately zero: lateral lane occupancy was already
+        # changed instantaneously above. Keep the learned acceleration untouched
+        # so longitudinal motion follows the ordinary HighwayEnv dynamics.
         physical_action = np.asarray([acceleration, 0.0], dtype=np.float32)
 
         # Sanitize the complete background population before the native update,
@@ -1866,31 +1720,17 @@ class HighwaySimulator:
         # highway-env version does not propagate it through native_terminated.
         effective_terminated = bool(native_terminated or raw_collision_contact)
 
-        if lane_change_completed:
-            self._lane_change_active = False
-            self._lane_change_source_index = None
-            self._lane_change_target_index = None
-            self._lane_change_progress_steps = 0
-            self._lane_change_started_step = None
-            self._lane_change_stable_steps = 0
-            self._active_lane_maneuver_id = None
-            self._active_lane_request_trace_id = None
-        elif self._lane_change_active:
-            # The current policy decision consumed one processing increment.
-            # Subsequent sampled lane requests remain blocked until completion.
-            self._lane_change_progress_steps = int(self._lane_change_progress_steps)
-
-        if lane_change_completed and lane_after_env_update != int(requested_target_lane_id):
+        if lane_changed and lane_after_env_update != int(requested_target_lane_id):
             print(
-                "[LANE CHANGE STATE WARNING]",
+                "[INSTANT LANE STATE WARNING]",
                 f"expected_target_lane={int(requested_target_lane_id)}",
                 f"lane_after_env_update={lane_after_env_update}",
                 f"position_before_env_update={position_before_env_update.tolist()}",
                 f"position_after_env_update={position_after_env_update.tolist()}",
-                "reason=underlying_env_did_not_preserve_completed_lane_transition",
+                "reason=underlying_env_did_not_preserve_instantaneous_lane_transition",
             )
             write_diagnostic_event(
-                "lane_change_state_mismatch", self,
+                "instant_lane_state_mismatch", self,
                 source_lane=int(source_lane_id),
                 requested_target_lane=int(requested_target_lane_id),
                 lane_before_env_update=int(lane_before_env_update),
@@ -1902,7 +1742,7 @@ class HighwaySimulator:
             )
 
         if collision:
-            print("[COLLISION EGO]",
+            print("[COLLISION EGO][INSTANT MODE]",
                   f"position={np.asarray(ego_after.position, dtype=float).tolist()}",
                   f"lane={int(ego_after.lane_index[2])}",
                   f"speed={speed_after:.3f}")
@@ -1912,7 +1752,7 @@ class HighwaySimulator:
         # than once per 5 Hz policy decision.
         obs = base_env.observation_type.observe()
         next_state = self._encode_state(obs)
-        self._assert_continuous_traffic_invariant("lane_change_processing_step")
+        self._assert_continuous_traffic_invariant("instant_step")
 
         # Instantaneous post-step TTC/GAP diagnostics only.
         edm_post_step = self._edm_interpretation_by_lane(self._min_ttc_by_lane())
@@ -1950,16 +1790,7 @@ class HighwaySimulator:
             "lane_after_env_update": int(lane_after_env_update),
             "position_before_env_update": position_before_env_update.copy(),
             "position_after_env_update": position_after_env_update.copy(),
-            "lane_change_completed_instantly": bool(lane_change_completed and INSTANT_LANE_CHANGE_MODE),
-            "lane_change_started": bool(lane_change_started),
-            "lane_change_completed": bool(lane_change_completed),
-            "lane_change_active": bool(self._lane_change_active),
-            "lane_change_progress": float(lane_change_progress),
-            "lane_change_progress_steps": int(lane_change_progress_steps_this_step),
-            "lane_change_processing_steps": int(LANE_CHANGE_PROCESSING_STEPS),
-            "lane_change_processing_time_s": float(LANE_CHANGE_PROCESSING_STEPS * POLICY_STEP_DURATION_S),
-            "requested_lane_action_id": int(requested_lane_action_id),
-            "lane_action_ignored_during_processing": bool(lane_action_ignored_during_processing),
+            "lane_change_completed_instantly": bool(lane_changed),
             "one_env_update_per_policy_action": bool(SIMULATION_SUBSTEPS_PER_POLICY == 1),
             "simulator_updates_per_policy_action": int(SIMULATION_SUBSTEPS_PER_POLICY),
             "traffic_update_frequency_hz": int(TRAFFIC_UPDATE_FREQUENCY_HZ),
@@ -1976,16 +1807,13 @@ class HighwaySimulator:
             "executed_steering": 0.0,
             "policy_action_context": safety_info,
             "instant_lane_change_mode": bool(INSTANT_LANE_CHANGE_MODE),
-            "lateral_transition_mode": (
-                "instantaneous" if INSTANT_LANE_CHANGE_MODE
-                else "multi_step_linear_interpolation"
-            ),
+            "lateral_transition_mode": "instantaneous",
             "longitudinal_motion_mode": "normal_acceleration_dynamics",
             "observed_acceleration": (speed_after - speed_before) / policy_dt,
             "edm_pre_action_by_lane": edm_pre_action,
             "edm_pre_env_step_by_lane": edm_pre_env_step,
             "edm_post_step_by_lane": edm_post_step,
-            "edm_role": "instantaneous_ttc_and_bumper_gap_features_for_rl_policy",
+            "edm_role": "instantaneous_ttc_and_bumper_gap_features_for_critic_only",
             "edm_action_intervention": False,
             "lane_before_action": int(lane_before_action),
             "vehicles_pre_env_step": vehicles_pre_env_step,
@@ -2895,7 +2723,7 @@ def create_highway_simulator(render_mode=None):
 
 
 # ============================================================
-# 4. Reward and n-step Actor-Critic update
+# 4. Reward and one-step Actor-Critic update
 # ============================================================
 
 def calculate_environment_reward(collision, speed_after_mps, speed_change_mps):
@@ -2922,20 +2750,17 @@ def calculate_environment_reward(collision, speed_after_mps, speed_change_mps):
 
 
 def update_actor_critic(policy, state, edm, action_aux, current_lane_id,
-                        n_step_return):
-    """Apply one Actor-Critic update using a precomputed n-step return target."""
+                        reward, next_state, next_edm, done):
     log_prob, value = policy.evaluate_sample(
         state, edm, current_lane_id,
         action_aux["lane_action_index"],
         action_aux["pre_tanh_acceleration"],
-        include_lane_log_prob=not bool(
-            action_aux.get("lane_action_ignored_during_processing", False)
-        ),
-        lane_change_locked=bool(action_aux.get("lane_change_locked", False)),
     )
-    target = torch.as_tensor(
-        [float(n_step_return)], dtype=torch.float32, device=DEVICE
-    )
+    with torch.no_grad():
+        next_value = policy.value(next_state, next_edm)
+        target = torch.as_tensor([reward], dtype=torch.float32, device=DEVICE)
+        if not done:
+            target = target + GAMMA * next_value
     advantage = target - value
     actor_loss = -(log_prob * advantage.detach()).mean()
     critic_loss = F.mse_loss(value, target)
@@ -2950,50 +2775,6 @@ def update_actor_critic(policy, state, edm, action_aux, current_lane_id,
         "critic_loss": float(critic_loss.detach().cpu().item()),
         "advantage": float(advantage.detach().mean().cpu().item()),
     }
-
-
-def _update_oldest_n_step_transition(policy, transition_buffer):
-    """Update the oldest buffered action using up to N_STEP_RETURN rewards.
-
-    If the selected window reaches a terminal transition, no value bootstrap is
-    added. Otherwise, bootstrap from the state following the final transition.
-    """
-    if not transition_buffer:
-        return None
-
-    n_steps = min(N_STEP_RETURN, len(transition_buffer))
-    discounted_return = 0.0
-    terminal_reached = False
-    last_transition = None
-
-    for offset in range(n_steps):
-        transition = transition_buffer[offset]
-        discounted_return += (GAMMA ** offset) * float(transition["reward"])
-        last_transition = transition
-        if bool(transition["done"]):
-            terminal_reached = True
-            n_steps = offset + 1
-            break
-
-    if not terminal_reached:
-        with torch.no_grad():
-            bootstrap_value = policy.value(
-                last_transition["next_state"],
-                last_transition["next_edm"],
-            )
-            discounted_return += (GAMMA ** n_steps) * float(
-                bootstrap_value.detach().cpu().item()
-            )
-
-    first_transition = transition_buffer.pop(0)
-    return update_actor_critic(
-        policy,
-        first_transition["state"],
-        first_transition["edm"],
-        first_transition["action_aux"],
-        first_transition["current_lane_id"],
-        discounted_return,
-    )
 
 
 # ============================================================
@@ -3020,9 +2801,6 @@ def train(simulator, policy):
     }
     config_record.update({
         "architecture": "EDM_conditioned_shared_encoder_actor_critic",
-        "learning_update": "online_n_step_actor_critic",
-        "n_step_return_horizon": int(N_STEP_RETURN),
-        "collision_penalty": float(COLLISION_PENALTY_MULTIPLIER),
         "actor_input": "ego_state_plus_fixed_absolute_lane_order_12D_EDM",
         "critic_input": "ego_state_plus_fixed_absolute_lane_order_12D_EDM",
         "actor_receives_edm": True,
@@ -3031,10 +2809,6 @@ def train(simulator, policy):
         "edm_action_intervention": False,
         "edm_prediction_horizon": False,
         "lane_action_mask": "physical_road_boundaries_only",
-        "lane_change_mode": "instantaneous" if INSTANT_LANE_CHANGE_MODE else "multi_step_linear_interpolation",
-        "lane_change_processing_steps": int(LANE_CHANGE_PROCESSING_STEPS),
-        "lane_change_processing_duration_s": float(LANE_CHANGE_PROCESSING_STEPS * POLICY_STEP_DURATION_S),
-        "new_lane_change_requests_blocked_during_active_manoeuvre": True,
         "collision_detection": "native_HighwayEnv_vehicle_body_geometry",
         "traffic_environment_source": "Q_criticEDM.py diagnostics branch, preserved ADT simulator",
     })
@@ -3060,7 +2834,6 @@ def train(simulator, policy):
         critic_losses = []
         start_time = time.time()
         steps = 0
-        n_step_buffer = []
 
         for step_index in range(MAX_EPISODE_STEPS):
             ego = simulator.env.unwrapped.vehicle
@@ -3070,8 +2843,7 @@ def train(simulator, policy):
             vehicles_before = snapshot_simulator_vehicles(simulator)
 
             sampled_action, action_aux = policy.act(
-                state, edm, current_lane, deterministic=False,
-                lane_change_locked=bool(getattr(simulator, "_lane_change_active", False)),
+                state, edm, current_lane, deterministic=False
             )
             acceleration = float(sampled_action[0])
             lane_delta = int(sampled_action[1])
@@ -3101,42 +2873,23 @@ def train(simulator, policy):
                 collision, speed_after, speed_change
             )
             next_edm = simulator.get_edm_features()
-            training_action_aux = dict(action_aux)
-            training_action_aux["lane_action_ignored_during_processing"] = bool(
-                info.get("lane_action_ignored_during_processing", False)
-            )
-            training_action_aux["lane_change_locked"] = bool(
-                action_aux.get("lane_change_locked", False)
-            )
 
             road_s_after = float(simulator._road_longitudinal_position(next_ego))
             transition_distance = max(0.0, road_s_after - road_s_before)
             if not collision:
                 safe_travel_distance_m += transition_distance
                 safe_steps += 1
-            if bool(info.get("lane_change_completed", info.get("lane_change_completed_instantly", False))):
+            if bool(info.get("lane_change_completed_instantly", False)):
                 lane_changes += 1
             if collision:
                 collision_count += 1
 
-            # Delay each policy update until a complete n-step window is
-            # available. The final partial windows are flushed after termination
-            # (or at the episode time limit) below.
-            n_step_buffer.append({
-                "state": np.asarray(state, dtype=np.float32).copy(),
-                "edm": np.asarray(edm, dtype=np.float32).copy(),
-                "action_aux": training_action_aux,
-                "current_lane_id": int(current_lane),
-                "reward": float(reward),
-                "next_state": np.asarray(next_state, dtype=np.float32).copy(),
-                "next_edm": np.asarray(next_edm, dtype=np.float32).copy(),
-                "done": bool(done),
-            })
-            if len(n_step_buffer) >= N_STEP_RETURN:
-                losses = _update_oldest_n_step_transition(policy, n_step_buffer)
-                if losses is not None:
-                    actor_losses.append(losses["actor_loss"])
-                    critic_losses.append(losses["critic_loss"])
+            losses = update_actor_critic(
+                policy, state, edm, action_aux, current_lane,
+                reward, next_state, next_edm, bool(done),
+            )
+            actor_losses.append(losses["actor_loss"])
+            critic_losses.append(losses["critic_loss"])
 
             episode_return += reward
             speed_sum += speed_after
@@ -3160,15 +2913,6 @@ def train(simulator, policy):
                     "lane_action_index": action_aux["lane_action_index"],
                     "lane_action_delta": lane_delta,
                     "target_lane": target_lane,
-                    "lane_change_started": bool(info.get("lane_change_started", False)),
-                    "lane_change_completed": bool(info.get("lane_change_completed", False)),
-                    "lane_change_active": bool(info.get("lane_change_active", False)),
-                    "lane_change_progress": float(info.get("lane_change_progress", 0.0)),
-                    "lane_change_progress_steps": int(info.get("lane_change_progress_steps", 0)),
-                    "lane_change_processing_steps": int(info.get("lane_change_processing_steps", LANE_CHANGE_PROCESSING_STEPS)),
-                    "lane_action_ignored_during_processing": bool(info.get("lane_action_ignored_during_processing", False)),
-                    "requested_target_lane_id": int(info.get("requested_target_lane_id", target_lane)),
-                    "actual_lane_after_step": int(next_ego.lane_index[2]),
                     "reward": reward,
                     "reward_components": reward_components,
                     "collision": collision,
@@ -3179,16 +2923,6 @@ def train(simulator, policy):
             state, edm = next_state, next_edm
             if done:
                 break
-
-        # Flush all remaining transitions. At a collision terminal, the n-step
-        # windows end at the terminal reward without bootstrapping. At the
-        # episode time limit, partial windows bootstrap from their final next
-        # state because the environment did not signal a terminal transition.
-        while n_step_buffer:
-            losses = _update_oldest_n_step_transition(policy, n_step_buffer)
-            if losses is not None:
-                actor_losses.append(losses["actor_loss"])
-                critic_losses.append(losses["critic_loss"])
 
         elapsed = time.time() - start_time
         row = {
@@ -3269,9 +3003,7 @@ def main():
     )
     print(
         f"Timing: simulation={SIMULATION_FREQUENCY_HZ}Hz, policy={POLICY_FREQUENCY_HZ}Hz, "
-        f"episode={MAX_EPISODE_STEPS} decisions ({MAX_EPISODE_DURATION_S:.1f}s), "
-        f"gamma={GAMMA}, n_step={N_STEP_RETURN}, "
-        f"collision_penalty={COLLISION_PENALTY_MULTIPLIER}."
+        f"episode={MAX_EPISODE_STEPS} decisions ({MAX_EPISODE_DURATION_S:.1f}s), gamma={GAMMA}."
     )
     print(
         f"ADT: uncapped traffic; initial front vehicles/lane={TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE}; "
