@@ -989,7 +989,7 @@ class HighwaySimulator:
                 "offroad_terminal": False,
 
                 # HighwayEnv advances an integer number of physical updates per
-                # policy action: 15 Hz / 1 Hz = 15 simulator updates per policy decision.
+                # policy action; the restored 5:5 clock gives one physics update per decision.
                 "simulation_frequency": simulation_frequency,
                 "policy_frequency": policy_frequency,
 
