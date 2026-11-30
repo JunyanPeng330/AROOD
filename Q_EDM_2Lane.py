@@ -356,6 +356,7 @@ EPISODE_TRAJECTORY_PATH = os.path.join(OUTPUT_DIR, "episode_trajectories.jsonl")
 DIAGNOSTIC_LOG_PATH = os.path.join(OUTPUT_DIR, "diagnostics.jsonl")
 NEGATIVE_SPEED_FIRST_TRANSITION_PATH = os.path.join(OUTPUT_DIR, "negative_speed_transition.txt")
 TRAJECTORY_RECORDING_ENABLED = os.environ.get("AROOD_RECORD_TRAJECTORIES", "2").strip().lower() not in {"0", "false", "no", "off"}
+VALIDATE_ONLY = os.environ.get("AROOD_VALIDATE_ONLY", "0").strip().lower() in {"1", "true", "yes", "on"}
 TRAJECTORY_RUN_ID = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 # --- Reproducibility ---
@@ -3411,6 +3412,10 @@ def main():
     print("Collision: native HighwayEnv vehicle-body geometry; actual ego collision terminates the episode.")
     simulator = create_highway_simulator()
     validate_simulator_handshake(simulator)
+    if VALIDATE_ONLY:
+        print("[VALIDATION ONLY] Simulator handshake and ADT invariants passed; training was not started.")
+        simulator.close()
+        return
     policy = EDMActorCritic().to(DEVICE)
     print(
         f"Input dimensions: ego={EGO_STATE_DIM}, EDM={EDM_FEATURE_DIM}, "
