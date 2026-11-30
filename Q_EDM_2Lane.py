@@ -1990,6 +1990,10 @@ class HighwaySimulator:
             "position_before_env_update": position_before_env_update.copy(),
             "position_after_env_update": position_after_env_update.copy(),
             "lane_change_completed_instantly": bool(lane_change_completed and INSTANT_LANE_CHANGE_MODE),
+            "ego_lane_change_cooldown_active": bool(ego_lane_change_cooldown_active),
+            "ego_lane_change_cooldown_steps_remaining": int(
+                getattr(self, "_ego_lane_change_cooldown_steps", 0)
+            ),
             "lane_change_started": bool(lane_change_started),
             "lane_change_completed": bool(lane_change_completed),
             "lane_change_active": bool(self._lane_change_active),
@@ -2297,9 +2301,10 @@ def _initialize_continuous_traffic(self):
     """Create staggered front queues in all lanes without a population cap.
 
     Two initial vehicles per lane are placed ahead of the ego at staggered
-    longitudinal offsets. Subsequent maintenance guarantees at least one
-    front vehicle in every lane. Rear-side traffic continues to use the normal
-    rear-boundary recycling path rather than being forced into the front queue.
+    longitudinal offsets. Subsequent maintenance preserves at least two
+    qualifying front vehicles in every lane. Rear-side traffic continues to
+    use the normal rear-boundary recycling path rather than being forced into
+    the front queue.
     """
     env = self.env.unwrapped
     ego = env.vehicle
@@ -3262,7 +3267,10 @@ def train(simulator, policy):
 
             sampled_action, action_aux = policy.act(
                 state, edm, current_lane, deterministic=False,
-                lane_change_locked=bool(getattr(simulator, "_lane_change_active", False)),
+                lane_change_locked=bool(
+                    getattr(simulator, "_lane_change_active", False)
+                    or getattr(simulator, "_ego_lane_change_cooldown_steps", 0) > 0
+                ),
             )
             acceleration = float(sampled_action[0])
             lane_delta = int(sampled_action[1])
