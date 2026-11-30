@@ -630,6 +630,7 @@ def record_episode_start(simulator, phase, episode_number, initial_state):
         "traffic_episode_population_target": None,
         "traffic_design": "uncapped_staggered_overtaking_with_per_lane_front_coverage",
         "traffic_initial_front_vehicles_per_lane": int(TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE),
+        "traffic_min_front_vehicles_per_lane": int(TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE),
         "traffic_initial_rear_vehicles_per_lane": int(TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE),
         "traffic_front_max_speed_mps": float(TRAFFIC_MAX_SPEED_MPS),
         "traffic_rear_max_speed_mps": float(TRAFFIC_REAR_MAX_SPEED_MPS),
@@ -3489,6 +3490,10 @@ def main():
         f"EDM: 2 lanes x [front TTC-to-{TTC_CLEARANCE_MARGIN_M:.1f}m, front physical GAP, "
         "rear TTC-to-margin, rear physical GAP]. No risk scores, reward shaping, "
         "prediction horizon, action veto or override."
+    )
+    print(
+        f"Lane changes: instantaneous execution; {EGO_LANE_CHANGE_COOLDOWN_S:.1f}s "
+        "post-change cooldown prevents immediate reversal."
     )
     print("Lane-action masking: physical road boundaries only.")
     print("Collision: native HighwayEnv vehicle-body geometry; actual ego collision terminates the episode.")
