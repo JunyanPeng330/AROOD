@@ -8,8 +8,9 @@ New AROOD baseline:
 - Builds a fixed-order 12D EDM representation (three absolute lanes x
   front/rear TTC-to-clearance and physical bumper GAP).
 - Supplies the identical [ego state, EDM] representation to Actor and Critic.
-- EDM performs measurement only: no safety scores, reward shaping, horizon,
-  action veto, action override, or lane recommendation.
+- EDM provides instantaneous TTC/GAP measurements. A selected-lane 3-second
+  physical-TTC warning contributes a modest predicted-risk penalty to RL reward;
+  it never vetoes, overrides, or rewrites the learned action.
 - The Actor learns LEFT / KEEP / RIGHT and continuous acceleration.
 - The only action mask enforces physical road boundaries.
 - Native HighwayEnv geometry remains authoritative for collisions.
@@ -386,7 +387,9 @@ MAX_PHYSICAL_ACCELERATION_MPS2 = 5.0
 INSTANT_LANE_CHANGE_MODE = True
 LANE_CHANGE_PROCESSING_STEPS = 0
 
-# --- Reward: actual environmental outcomes only; no EDM-derived terms ---
+# --- Reward: acceleration utility + selected-lane predicted risk + actual collision ---
+EDM_COLLISION_WARNING_TTC_S = 3.0
+PREDICTED_COLLISION_PENALTY_MAX = 1.0
 COLLISION_PENALTY_MULTIPLIER = 100.0
 ACCELERATION_REWARD_AT_OR_ABOVE_SPEED_LIMIT = 1.0
 SPEED_REWARD_ENABLED = False
@@ -2800,7 +2803,30 @@ def create_highway_simulator(render_mode=None):
 # 4. Reward and one-step Actor-Critic update
 # ============================================================
 
-def calculate_environment_reward(collision, speed_after_mps, speed_change_mps):
+def _predicted_collision_ttc_for_lane(edm_snapshot_by_lane, lane_id):
+    """Return the minimum physical front/rear TTC in the selected lane.
+
+    The snapshot is captured before the action is executed. Infinite or
+    unavailable TTC means no longitudinal collision is predicted under the
+    current constant-relative-speed estimate.
+    """
+    try:
+        lane_values = edm_snapshot_by_lane.get(int(lane_id), {})
+    except (AttributeError, TypeError, ValueError):
+        lane_values = {}
+    candidates = []
+    for side in ("front", "rear"):
+        try:
+            ttc = float(lane_values.get(f"{side}_ttc_s", float("inf")))
+        except (TypeError, ValueError):
+            ttc = float("inf")
+        if np.isfinite(ttc):
+            candidates.append(max(0.0, ttc))
+    return min(candidates) if candidates else float("inf")
+
+
+def calculate_environment_reward(collision, speed_after_mps, speed_change_mps,
+                                 predicted_collision_ttc_s=float("inf")):
     max_delta_v = max(MAX_ACCELERATION_PER_POLICY_STEP_MPS, 1e-8)
     clipped_delta_v = float(np.clip(speed_change_mps, -max_delta_v, max_delta_v))
     if float(speed_after_mps) >= SPEED_LIMIT_MPS:
@@ -2809,12 +2835,41 @@ def calculate_environment_reward(collision, speed_after_mps, speed_change_mps):
         acceleration_reward = float(
             (abs(clipped_delta_v) + clipped_delta_v) / (2.0 * max_delta_v)
         )
+    # A smooth, action-conditioned anticipatory penalty begins at the
+    # practical 3-second physical-TTC warning boundary and reaches its
+    # configured maximum at TTC <= 0. This is a learning signal only.
+    try:
+        risk_ttc = float(predicted_collision_ttc_s)
+    except (TypeError, ValueError):
+        risk_ttc = float("inf")
+    if np.isfinite(risk_ttc) and risk_ttc <= EDM_COLLISION_WARNING_TTC_S:
+        risk_fraction = 1.0 - float(np.clip(
+            max(0.0, risk_ttc) / max(EDM_COLLISION_WARNING_TTC_S, 1e-8),
+            0.0, 1.0
+        ))
+        predicted_collision_risk_penalty = (
+            PREDICTED_COLLISION_PENALTY_MAX * risk_fraction
+        )
+    else:
+        predicted_collision_risk_penalty = 0.0
+
     collision_penalty = (
         COLLISION_PENALTY_MULTIPLIER if collision else 0.0
     )
-    reward = float(acceleration_reward - collision_penalty)
+    reward = float(
+        acceleration_reward
+        - predicted_collision_risk_penalty
+        - collision_penalty
+    )
     return reward, {
         "acceleration_reward": float(acceleration_reward),
+        "predicted_collision_risk_ttc_s": (
+            float(risk_ttc) if np.isfinite(risk_ttc) else float("inf")
+        ),
+        "predicted_collision_warning": bool(
+            np.isfinite(risk_ttc) and risk_ttc <= EDM_COLLISION_WARNING_TTC_S
+        ),
+        "predicted_collision_risk_penalty": float(predicted_collision_risk_penalty),
         "collision_penalty": float(collision_penalty),
         "speed_reward": 0.0,
         "speed_change_mps": float(speed_change_mps),
@@ -2881,7 +2936,9 @@ def train(simulator, policy):
         "edm_slot_identity_persistence": False,
         "actor_receives_edm": True,
         "critic_receives_edm": True,
-        "edm_reward_shaping": False,
+        "edm_reward_shaping": "selected_lane_physical_TTC_linear_penalty",
+        "edm_collision_warning_ttc_s": EDM_COLLISION_WARNING_TTC_S,
+        "predicted_collision_penalty_max": PREDICTED_COLLISION_PENALTY_MAX,
         "edm_action_intervention": False,
         "edm_prediction_horizon": False,
         "lane_action_mask": "physical_road_boundaries_only",
@@ -2949,8 +3006,14 @@ def train(simulator, policy):
             speed_after = float(next_ego.speed)
             collision = bool(info.get("collision", False))
             speed_change = speed_after - speed_before
+            # Use the pre-action TTC snapshot in the lane selected by this
+            # action (KEEP=current lane; CHANGE=the instantaneous destination).
+            # The actual collision penalty remains a separate terminal signal.
+            predicted_collision_ttc = _predicted_collision_ttc_for_lane(
+                info.get("edm_pre_action_by_lane", {}), target_lane
+            )
             reward, reward_components = calculate_environment_reward(
-                collision, speed_after, speed_change
+                collision, speed_after, speed_change, predicted_collision_ttc
             )
             next_edm = simulator.get_edm_features()
             next_edm_slots = simulator.get_edm_slot_assignments()
@@ -3096,8 +3159,9 @@ def main():
     )
     print(
         f"EDM: 3 lanes x [front TTC-to-{TTC_CLEARANCE_MARGIN_M:.1f}m, front physical GAP, "
-        "rear TTC-to-margin, rear physical GAP]. No risk scores, reward shaping, "
-        "prediction horizon, action veto or override."
+        "rear TTC-to-margin, rear physical GAP]. Selected-lane physical TTC "
+        f"warning={EDM_COLLISION_WARNING_TTC_S:.1f}s; max predicted-risk penalty="
+        f"{PREDICTED_COLLISION_PENALTY_MAX:.2f}. No action veto or override."
     )
     print("Lane-action masking: physical road boundaries only.")
     print("Collision: native simulator geometry; actual collision terminates the episode.")
