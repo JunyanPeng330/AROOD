@@ -397,7 +397,7 @@ VEHICLE_WIDTH_M = 2.0
 TTC_CLEARANCE_MARGIN_M = 5.0
 EDM_TTC_INPUT_MAX_S = 30.0
 EDM_GAP_INPUT_MAX_M = 1000.0
-EDM_MISSING_VALUE = 1.1                 # Distinct from present/non-closing (1.0)
+EDM_MISSING_VALUE = 1.0                 # Empty/unbounded slots use the maximum normalized value
 EDM_LANE_COUNT = NUM_LANES
 EDM_FEATURES_PER_LANE = 4                # front TTC, front GAP, rear TTC, rear GAP
 EDM_FEATURE_DIM = EDM_LANE_COUNT * EDM_FEATURES_PER_LANE
@@ -1403,20 +1403,36 @@ class HighwaySimulator:
         return result
 
     def _edm_interpretation_by_lane(self, lane_metrics=None):
-        """Raw TTC/GAP snapshot for diagnostics; no categories or risk scores."""
+        """Finite, maximum-capped TTC/GAP snapshot; identity remains separate."""
         lane_metrics = self._min_ttc_by_lane() if lane_metrics is None else lane_metrics
+
+        def _max_capped(value, maximum):
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return float(maximum)
+            if not np.isfinite(number):
+                return float(maximum)
+            return float(np.clip(number, 0.0, float(maximum)))
+
         return {
             int(lane_id): {
-                "front_ttc_s": float(values.get("front_ttc", float("inf"))),
-                "rear_ttc_s": float(values.get("rear_ttc", float("inf"))),
-                "front_ttc_to_margin_s": float(values.get("front_ttc_buffer", float("inf"))),
-                "rear_ttc_to_margin_s": float(values.get("rear_ttc_buffer", float("inf"))),
-                "front_bumper_gap_m": float(values.get("front_gap", float("inf"))),
-                "rear_bumper_gap_m": float(values.get("rear_gap", float("inf"))),
-                "front_gap_after_margin_m": float(values.get("front_ttc_effective_gap", float("inf"))),
-                "rear_gap_after_margin_m": float(values.get("rear_ttc_effective_gap", float("inf"))),
+                "front_ttc_s": _max_capped(values.get("front_ttc"), EDM_TTC_INPUT_MAX_S),
+                "rear_ttc_s": _max_capped(values.get("rear_ttc"), EDM_TTC_INPUT_MAX_S),
+                "front_ttc_to_margin_s": _max_capped(values.get("front_ttc_buffer"), EDM_TTC_INPUT_MAX_S),
+                "rear_ttc_to_margin_s": _max_capped(values.get("rear_ttc_buffer"), EDM_TTC_INPUT_MAX_S),
+                "front_bumper_gap_m": _max_capped(values.get("front_gap"), EDM_GAP_INPUT_MAX_M),
+                "rear_bumper_gap_m": _max_capped(values.get("rear_gap"), EDM_GAP_INPUT_MAX_M),
+                "front_gap_after_margin_m": _max_capped(
+                    values.get("front_ttc_effective_gap"), EDM_GAP_INPUT_MAX_M
+                ),
+                "rear_gap_after_margin_m": _max_capped(
+                    values.get("rear_ttc_effective_gap"), EDM_GAP_INPUT_MAX_M
+                ),
                 "front_body_overlap": bool(values.get("front_body_overlap", False)),
                 "rear_body_overlap": bool(values.get("rear_body_overlap", False)),
+                # None here means the slot has no selected vehicle; it is not
+                # used as a substitute for an infinite TTC or GAP measurement.
                 "front_vehicle_id": values.get("front_vehicle_id"),
                 "rear_vehicle_id": values.get("rear_vehicle_id"),
             }
@@ -2694,7 +2710,9 @@ def _get_edm_features_ego_relative_lane_order(self):
             gap_key = f"{side}_gap"
             ttc_key = f"{side}_ttc_buffer"
             vehicle_key = f"{side}_vehicle_id"
-            # A missing vehicle is distinct from a present, non-closing vehicle.
+            # An empty slot receives the same maximum-normalized values as
+            # an unbounded TTC/GAP. Slot identity is retained separately in
+            # diagnostics; the Actor/Critic input sees maximum, not None.
             if lane.get(vehicle_key) is None:
                 features.extend([EDM_MISSING_VALUE, EDM_MISSING_VALUE])
                 continue
@@ -2729,12 +2747,20 @@ def _get_edm_slot_assignments(self):
         assignments[role] = {}
         for side in ("front", "rear"):
             center_gap = float(lane.get(f"{side}_center_gap", float("inf")))
+            maximum_relative_distance = (
+                TRAFFIC_REFERENCE_FRONT_M if side == "front"
+                else TRAFFIC_REFERENCE_REAR_M
+            )
             assignments[role][side] = {
                 "lane_id": lane_id if 0 <= lane_id < NUM_LANES else None,
                 "vehicle_uid": lane.get(f"{side}_vehicle_uid"),
+                # Empty/unbounded distance is represented by the maximum
+                # reference distance. Vehicle identity remains None only when
+                # no vehicle actually occupies the slot.
                 "relative_longitudinal_m": (
-                    center_gap if side == "front" else -center_gap
-                ) if np.isfinite(center_gap) else None,
+                    min(abs(center_gap), maximum_relative_distance)
+                    if np.isfinite(center_gap) else maximum_relative_distance
+                ),
             }
     return assignments
 
