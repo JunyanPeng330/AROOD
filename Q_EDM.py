@@ -352,7 +352,7 @@ def _vehicle_overlaps_lane_corridor(road, vehicle, lane_index):
 # --- Experiment identity and outputs ---
 EXPERIMENT_NAME = "AROOD_EDM_ActorCritic"
 OUTPUT_DIR = "Q_EDM_AC"
-MODEL_PATH = os.path.join("policy", "Q_EDM.pt")
+MODEL_PATH = os.path.join("policy", "Q_EDM_AC.pt")
 METRICS_CSV_PATH = os.path.join(OUTPUT_DIR, "training_metrics.csv")
 METRICS_JSONL_PATH = os.path.join(OUTPUT_DIR, "training_metrics.jsonl")
 CONFIG_PATH = os.path.join(OUTPUT_DIR, "experiment_config.json")
@@ -367,8 +367,8 @@ SEED = 42
 
 # --- Training ---
 NUM_ONLINE_EPISODES = 100
-MAX_EPISODE_STEPS = 1000                 # RL decisions per episode
-GAMMA = 1.0                              # Discount per policy decision
+MAX_EPISODE_STEPS = 800                 # RL decisions per episode
+GAMMA = 0.7                              # Discount per policy decision
 POLICY_LR = 3e-4
 HIDDEN_DIM = 128
 VALUE_LOSS_WEIGHT = 0.5
@@ -377,20 +377,25 @@ INITIAL_ACCELERATION_LOG_STD = -0.5
 CHECKPOINT_INTERVAL_EPISODES = 10
 
 # --- Simulator and policy timing ---
-SIMULATION_FREQUENCY_HZ = 15             # Physical simulator updates per second
-POLICY_FREQUENCY_HZ = 15                 # Agent decisions per second
+SIMULATION_FREQUENCY_HZ = 5            # Physical simulator updates per second
+POLICY_FREQUENCY_HZ = 5                 # Agent decisions per second
 NUM_LANES = 3
 SPEED_LIMIT_MPS = 40.0
 MAX_PHYSICAL_ACCELERATION_MPS2 = 5.0
 INSTANT_LANE_CHANGE_MODE = True
 LANE_CHANGE_PROCESSING_STEPS = 0
 
+# --- Reward: actual environmental outcomes only; no EDM-derived terms ---
+COLLISION_PENALTY_MULTIPLIER = 10.0
+ACCELERATION_REWARD_AT_OR_ABOVE_SPEED_LIMIT = 1.0
+SPEED_REWARD_ENABLED = False
+
 # --- Vehicle geometry and EDM semantics ---
 VEHICLE_LENGTH_M = 5.0
 VEHICLE_WIDTH_M = 2.0
 TTC_CLEARANCE_MARGIN_M = 5.0
 EDM_TTC_INPUT_MAX_S = 30.0
-EDM_GAP_INPUT_MAX_M = 200.0
+EDM_GAP_INPUT_MAX_M = 1000.0
 EDM_MISSING_VALUE = 1.1                 # Distinct from present/non-closing (1.0)
 EDM_LANE_COUNT = NUM_LANES
 EDM_FEATURES_PER_LANE = 4                # front TTC, front GAP, rear TTC, rear GAP
@@ -399,13 +404,10 @@ EGO_STATE_DIM = 6                        # speed, acceleration, 3-lane one-hot, 
 STATE_DIM = EGO_STATE_DIM
 ACTION_DIM = 2                            # simulator adapter: [normalized acceleration, KEEP/CHANGE]
 
-# --- Reward: actual environmental outcomes only; no EDM-derived terms ---
-COLLISION_PENALTY_MULTIPLIER = 10.0
-ACCELERATION_REWARD_AT_OR_ABOVE_SPEED_LIMIT = 1.0
-SPEED_REWARD_ENABLED = False
+
 
 # --- Existing efficiency-testing ADT traffic environment (preserved) ---
-TRAFFIC_REFERENCE_FRONT_M = 600.0
+TRAFFIC_REFERENCE_FRONT_M = 1000.0
 TRAFFIC_REFERENCE_REAR_M = 400.0
 TRAFFIC_ENTRY_BUFFER_M = 200.0
 TRAFFIC_RECYCLING_BUFFER_M = 400.0
@@ -420,11 +422,11 @@ TRAFFIC_REAR_SPAWN_MAX_M = TRAFFIC_REFERENCE_REAR_M + TRAFFIC_ENTRY_BUFFER_M
 MAX_SURROUNDING_TRAFFIC_VEHICLES = None
 TRAFFIC_TARGET_COUNT = None
 TRAFFIC_EXPECTED_REFERENCE_POPULATION = None
-TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE = 4
+TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE = 2
 TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE = 1
 TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE = 1
-MIN_INITIAL_GAP_M = 40.0
-MIN_INSERTION_GAP_M = 40.0
+MIN_INITIAL_GAP_M = 100.0
+MIN_INSERTION_GAP_M = 200.0
 TRAFFIC_MIN_SPEED_MPS = 25.0
 TRAFFIC_MAX_SPEED_MPS = 36.0
 TRAFFIC_REAR_MAX_SPEED_MPS = 50.0
@@ -2050,7 +2052,7 @@ def _initialize_continuous_traffic(self):
     env.road.vehicles = [ego]
     ego_s = _road_s(self, ego)
 
-    lane_base_offsets = {0: 100.0, 1: 150.0, 2: 200.0}
+    lane_base_offsets = {0: 300.0, 1: 500.0, 2: 700.0}
     spawned = 0
     for lane_id in range(NUM_LANES):
         for queue_index in range(TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE):
@@ -2733,7 +2735,7 @@ def calculate_environment_reward(collision, speed_after_mps, speed_change_mps):
             (abs(clipped_delta_v) + clipped_delta_v) / (2.0 * max_delta_v)
         )
     collision_penalty = (
-        COLLISION_PENALTY_MULTIPLIER * acceleration_reward if collision else 0.0
+        COLLISION_PENALTY_MULTIPLIER if collision else 0.0
     )
     reward = float(acceleration_reward - collision_penalty)
     return reward, {
