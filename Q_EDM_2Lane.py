@@ -2947,10 +2947,30 @@ def validate_simulator_handshake(simulator):
         if vehicle is not ego
         and getattr(vehicle, "_arood_traffic_manager", None) is not simulator
     ]
-    if not managed or unmanaged:
+    expected_initial_population = (
+        NUM_LANES * TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE
+        + NUM_LANES * TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE
+    )
+    if len(managed) != expected_initial_population or unmanaged:
         raise RuntimeError(
-            f"ADT population mismatch: managed={len(managed)}, unmanaged={len(unmanaged)}."
+            "ADT population mismatch after reset: "
+            f"managed={len(managed)}, expected={expected_initial_population}, "
+            f"unmanaged={len(unmanaged)}."
         )
+    front_by_lane = {
+        lane_id: sum(
+            int(vehicle.lane_index[2]) == lane_id
+            and _road_s(simulator, vehicle) > _road_s(simulator, ego)
+            and getattr(vehicle, "_arood_traffic_role", None) == "front"
+            for vehicle in managed
+        )
+        for lane_id in range(NUM_LANES)
+    }
+    if any(
+        count < TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE
+        for count in front_by_lane.values()
+    ):
+        raise RuntimeError(f"Initial ADT front coverage failed: {front_by_lane}")
     simulator._assert_continuous_traffic_invariant("handshake_reset")
 
     road = base_env.road
