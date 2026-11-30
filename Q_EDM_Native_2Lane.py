@@ -300,7 +300,7 @@ INITIAL_SPAWN_MAX_ATTEMPTS = 50000
 BOUNDARY_SPAWN_MAX_ATTEMPTS = 200
 
 # --- Simulator observation internals (not policy traffic observations) ---
-NUM_SURROUNDING_VEHICLES = 6
+NUM_SURROUNDING_VEHICLES = 4
 VEHICLE_FEATURES = 7
 NUM_VEHICLE_ROWS = NUM_SURROUNDING_VEHICLES + 1
 
@@ -446,7 +446,7 @@ def record_episode_start(simulator, phase, episode_number, initial_state):
             len(simulator.env.unwrapped.road.vehicles) - 1
         ),
         "num_lanes": int(NUM_LANES),
-        "managed_surrounding_vehicle_slots": int(NUM_SURROUNDING_VEHICLES),
+        "nearest_vehicle_slots_for_edm": int(NUM_SURROUNDING_VEHICLES),
         "speed_limit_mps": float(SPEED_LIMIT),
         "ttc_clearance_margin_m": float(TTC_CLEARANCE_MARGIN_M),
         "initial_state": np.asarray(initial_state, dtype=np.float32).tolist(),
@@ -588,7 +588,7 @@ def to_tensor(x):
 
 # ============================================================
 # 2. EDM-conditioned Actor-Critic
-# Both Actor and Critic receive the identical [ego state, 12 EDM features].
+# Both Actor and Critic receive the identical [ego state, 8 EDM features].
 # Lane actions are masked at physical road boundaries and locked to KEEP
 # while an already accepted multi-step lane change is being processed.
 # ============================================================
