@@ -211,7 +211,7 @@ EDM_MISSING_VALUE = 1.1                 # Distinct from present/non-closing (1.0
 EDM_LANE_COUNT = NUM_LANES
 EDM_FEATURES_PER_LANE = 4                # front TTC, front GAP, rear TTC, rear GAP
 EDM_FEATURE_DIM = EDM_LANE_COUNT * EDM_FEATURES_PER_LANE
-EGO_STATE_DIM = 6                        # speed, acceleration, 3-lane one-hot, episode progress
+EGO_STATE_DIM = 6                        # speed, acceleration, two-lane one-hot, reserved, episode progress
 STATE_DIM = EGO_STATE_DIM
 ACTION_DIM = 2                            # simulator adapter: [normalized acceleration, KEEP/CHANGE]
 
@@ -2650,21 +2650,6 @@ HighwaySimulator._lane_index_for_id = lambda self, lane_id: (
 HighwaySimulator._road_longitudinal_position = _road_s
 
 
-HighwaySimulator._lane_index_for_id = lambda self, lane_id: (
-    self.env.unwrapped.vehicle.lane_index[0],
-    self.env.unwrapped.vehicle.lane_index[1],
-    int(lane_id),
-)
-HighwaySimulator._road_longitudinal_position = _road_s
-HighwaySimulator.idm_acceleration = _idm_acceleration
-HighwaySimulator.adt_vehicle_acceleration = _adt_vehicle_acceleration
-HighwaySimulator.adt_try_lane_change = _adt_try_lane_change
-HighwaySimulator._spawn_traffic_vehicle = _spawn_traffic_vehicle
-HighwaySimulator._initialize_continuous_traffic = _initialize_continuous_traffic
-HighwaySimulator._maintain_continuous_traffic = _maintain_continuous_traffic
-HighwaySimulator._assert_continuous_traffic_invariant = _assert_continuous_traffic_invariant
-HighwaySimulator._sanitize_all_traffic_speeds = _sanitize_all_traffic_speeds
-
 def create_highway_simulator(render_mode=None):
     return HighwaySimulator(
         state_dim=STATE_DIM,
@@ -3054,10 +3039,10 @@ def main():
         f"collision_penalty={COLLISION_PENALTY_MULTIPLIER}."
     )
     print(
-        f"ADT: uncapped traffic; initial front vehicles/lane={TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE}; "
-        f"minimum front vehicles/lane={TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE}; "
-        f"traffic speed={TRAFFIC_MIN_SPEED_MPS:.1f}-{TRAFFIC_MAX_SPEED_MPS:.1f}m/s "
-        f"(front), rear max={TRAFFIC_REAR_MAX_SPEED_MPS:.1f}m/s."
+        f"Traffic: native HighwayEnv IDM/MOBIL; vehicles_count=20; no forced lane coverage; "
+        
+        f"no artificial traffic speed floor; "
+        f"background speed follows native traffic dynamics."
     )
     print(
         f"EDM: 3 lanes x [front TTC-to-{TTC_CLEARANCE_MARGIN_M:.1f}m, front physical GAP, "
