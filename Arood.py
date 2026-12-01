@@ -11,7 +11,7 @@ New AROOD baseline:
 - EDM provides instantaneous TTC/GAP measurements. A selected-lane 3-second
   physical-TTC warning contributes a modest predicted-risk penalty to RL reward;
   it never vetoes, overrides, or rewrites the learned action.
-- The Actor learns LEFT / KEEP / RIGHT and continuous acceleration.
+- The Actor selects an absolute target lane (Lane 1 / Lane 2 / Lane 3) and continuous acceleration.
 - The only action mask enforces physical road boundaries.
 - Native HighwayEnv geometry remains authoritative for collisions.
 
@@ -731,29 +731,15 @@ def _safe_float_for_diagnostic(value):
         return repr(value)
 
 
-def lane_action_index_to_delta(lane_action_index):
-    """Map categorical policy index 0/1/2 to semantic relative lane delta -1/0/+1."""
-    index = int(np.clip(np.rint(float(lane_action_index)), 0, 2))
-    return index - 1
+def lane_action_index_to_target_lane_id(lane_action_index):
+    """Categorical policy choices 0/1/2 directly identify simulator lanes 0/1/2."""
+    return int(np.clip(np.rint(float(lane_action_index)), 0, NUM_LANES - 1))
 
 
-def lane_action_delta_to_index(lane_action_delta):
-    """Map semantic relative lane delta -1/0/+1 to categorical policy index 0/1/2."""
-    delta = int(np.clip(np.rint(float(lane_action_delta)), -1, 1))
-    return delta + 1
+def target_lane_id_to_label(target_lane_id):
+    """Return the human-facing fixed lane label for simulator lane ID 0/1/2."""
+    return f"Lane {int(target_lane_id) + 1}"
 
-
-def relative_lane_delta_to_absolute_lane(current_lane_id, lane_action_delta):
-    """Convert LEFT/KEEP/RIGHT intent to absolute Highway lane ID.
-
-    This highway-v0 road graph numbers lanes in the opposite direction to the
-    semantic convention: absolute lane IDs increase toward the left. Therefore
-    LEFT (-1) maps to current_lane_id + 1, KEEP (0) to current_lane_id, and
-    RIGHT (+1) to current_lane_id - 1. Absolute IDs remain geometry identifiers.
-    """
-    current_lane_id = int(current_lane_id)
-    delta = int(np.clip(np.rint(float(lane_action_delta)), -1, 1))
-    return current_lane_id - delta
 
 
 def to_tensor(x):
@@ -778,15 +764,10 @@ def to_tensor(x):
 # The only action mask is physical road-boundary validity.
 # ============================================================
 
-def build_actor_lane_mask(current_lane_id):
-    """Mask only lane changes that would leave the physical three-lane road."""
-    current_lane_id = int(current_lane_id)
-    # Categorical indices 0/1/2 mean LEFT/KEEP/RIGHT = lane delta -1/0/+1.
-    return np.asarray([
-        0 <= relative_lane_delta_to_absolute_lane(current_lane_id, -1) < NUM_LANES,
-        True,
-        0 <= relative_lane_delta_to_absolute_lane(current_lane_id, +1) < NUM_LANES,
-    ], dtype=np.bool_)
+def build_actor_lane_mask(current_lane_id=None):
+    """All three fixed target lanes are valid strategic choices on this road."""
+    return np.ones(NUM_LANES, dtype=np.bool_)
+
 
 
 def combine_ego_and_edm(ego_state, edm_features):
@@ -886,14 +867,15 @@ class EDMActorCritic(nn.Module):
             lane_dist.log_prob(lane_index)
             + self.squashed_log_probability(accel_dist, pre_tanh)
         )
-        lane_action_delta = int(lane_index[0].detach().cpu().item()) - 1
+        target_lane_id = int(lane_index[0].detach().cpu().item())
         action = np.asarray(
-            [float(acceleration[0].detach().cpu().item()), lane_action_delta],
+            [float(acceleration[0].detach().cpu().item()), target_lane_id],
             dtype=np.float32,
         )
         aux = {
-            "lane_action_index": int(lane_index[0].detach().cpu().item()),
-            "lane_action_delta": lane_action_delta,
+            "lane_action_index": target_lane_id,
+            "target_lane_id": target_lane_id,
+            "target_lane_label": target_lane_id_to_label(target_lane_id),
             "pre_tanh_acceleration": float(pre_tanh[0].detach().cpu().item()),
             "log_probability": float(log_prob[0].detach().cpu().item()),
             "valid_lane_action_mask": valid_mask.tolist(),
@@ -1369,16 +1351,14 @@ class HighwaySimulator:
         return lane_ttc
 
     def get_critic_edm_features(self):
-        """Normalized instantaneous TTC/GAP for current, left and right lanes.
+        """Normalized instantaneous TTC/GAP in fixed absolute Lane 1/2/3 order.
 
-        Order per role: front TTC-to-5m-clearance, front physical bumper GAP,
-        rear TTC-to-5m-clearance, rear physical bumper GAP. Infinite TTC/GAP
-        maps to the configured maximum; no risk score or future rollout exists.
+        Each lane contributes front TTC/GAP followed by rear TTC/GAP.
+        Infinite TTC/GAP maps to the configured maximum.
         """
         metrics = self._min_ttc_by_lane()
-        ego_lane = int(self.env.unwrapped.vehicle.lane_index[2])
         features = []
-        for lane_id in (ego_lane, ego_lane + 1, ego_lane - 1):
+        for lane_id in range(NUM_LANES):
             values = metrics.get(lane_id, {})
             for ttc_key, gap_key in (
                 ("front_ttc_buffer", "front_gap"),
@@ -2650,21 +2630,15 @@ def _encode_ego_state(self, obs=None):
     return state
 
 
-def _get_edm_features_ego_relative_lane_order(self):
-    """Return 12 features in ego-relative order: LEFT, CURRENT, RIGHT.
+def _get_edm_features_fixed_lane_order(self):
+    """Return EDM features in fixed absolute Lane 1, Lane 2, Lane 3 order.
 
-    Each lane contributes FRONT TTC/GAP then REAR TTC/GAP. Resolve absolute
-    lane IDs from the ego's current lane on every call.
+    Each lane contributes FRONT TTC/GAP then REAR TTC/GAP. The feature index
+    always refers to the same physical simulator lane, regardless of ego lane.
     """
     lane_metrics = self._min_ttc_by_lane()
-    ego_lane_id = int(self.env.unwrapped.vehicle.lane_index[2])
-    relative_lane_order = (
-        ("left", ego_lane_id + 1),
-        ("current", ego_lane_id),
-        ("right", ego_lane_id - 1),
-    )
     features = []
-    for _role, lane_id in relative_lane_order:
+    for lane_id in range(NUM_LANES):
         lane = lane_metrics.get(lane_id, {})
         for side in ("front", "rear"):
             gap_key = f"{side}_gap"
@@ -2698,11 +2672,8 @@ def _get_edm_slot_assignments(self):
     metrics = self._min_ttc_by_lane()
     ego_lane_id = int(self.env.unwrapped.vehicle.lane_index[2])
     assignments = {}
-    for role, lane_id in (
-        ("left", ego_lane_id + 1),
-        ("current", ego_lane_id),
-        ("right", ego_lane_id - 1),
-    ):
+    for lane_id in range(NUM_LANES):
+        role = target_lane_id_to_label(lane_id).replace(" ", "_").lower()
         lane = metrics.get(lane_id, {})
         assignments[role] = {}
         for side in ("front", "rear"):
@@ -2727,8 +2698,8 @@ def _get_edm_slot_assignments(self):
 
 # Actor and Critic receive identical, freshly selected ego-relative EDM slots.
 HighwaySimulator._encode_state = _encode_ego_state
-HighwaySimulator.get_critic_edm_features = _get_edm_features_ego_relative_lane_order
-HighwaySimulator.get_edm_features = _get_edm_features_ego_relative_lane_order
+HighwaySimulator.get_critic_edm_features = _get_edm_features_fixed_lane_order
+HighwaySimulator.get_edm_features = _get_edm_features_fixed_lane_order
 HighwaySimulator.get_edm_slot_assignments = _get_edm_slot_assignments
 
 # Preserve the original ADT traffic manager and its boundary-only replenishment.
@@ -2876,10 +2847,13 @@ def train(simulator, policy):
     }
     config_record.update({
         "architecture": "EDM_conditioned_shared_encoder_actor_critic",
-        "actor_input": "ego_state_plus_ego_relative_LEFT_CURRENT_RIGHT_12D_EDM",
-        "critic_input": "ego_state_plus_ego_relative_LEFT_CURRENT_RIGHT_12D_EDM",
-        "edm_slot_update": "reselect_nearest_front_and_rear_by_current_ego_relative_longitudinal_position_each_decision",
+        "actor_input": "ego_state_with_absolute_lane_one_hot_plus_fixed_absolute_Lane_1_2_3_12D_EDM",
+        "critic_input": "ego_state_with_absolute_lane_one_hot_plus_fixed_absolute_Lane_1_2_3_12D_EDM",
+        "edm_slot_update": "reselect_nearest_front_and_rear_within_each_fixed_absolute_lane_each_decision",
         "edm_slot_identity_persistence": False,
+        "lane_identity_convention": "fixed_absolute_Lane_1_Lane_2_Lane_3",
+        "lane_policy_action": "categorical_absolute_target_lane_id_0_1_2",
+        "lane_action_semantics": "KEEP_or_CHANGE_is_derived_from_target_lane_vs_current_lane",
         "actor_receives_edm": True,
         "critic_receives_edm": True,
         "edm_reward_shaping": "selected_lane_physical_TTC_linear_penalty",
@@ -2887,7 +2861,7 @@ def train(simulator, policy):
         "predicted_collision_penalty_max": PREDICTED_COLLISION_PENALTY_MAX,
         "edm_action_intervention": False,
         "edm_prediction_horizon": False,
-        "lane_action_mask": "physical_road_boundaries_only",
+        "lane_action_mask": "all_three_existing_absolute_target_lanes_valid",
         "collision_detection": "native_HighwayEnv_vehicle_body_geometry",
         "traffic_environment_source": "Q_criticEDM.py diagnostics branch, preserved ADT simulator",
     })
@@ -2929,20 +2903,19 @@ def train(simulator, policy):
                 state, edm, current_lane, deterministic=False
             )
             acceleration = float(sampled_action[0])
-            lane_delta = int(sampled_action[1])
-            target_lane = relative_lane_delta_to_absolute_lane(current_lane, lane_delta)
+            target_lane_id = int(action_aux["target_lane_id"])
 
-            # The simulator adapter retains its original [acceleration, KEEP/CHANGE]
-            # interface. The Actor itself selects the actual relative lane direction.
+            # The Actor selects an absolute target lane. The simulator adapter
+            # retains its binary [acceleration, KEEP/CHANGE] execution interface.
             simulator_action = np.asarray(
-                [acceleration, 1.0 if lane_delta != 0 else 0.0], dtype=np.float32
+                [acceleration, 1.0 if target_lane_id != current_lane else 0.0], dtype=np.float32
             )
             next_state, _, done, info = simulator.step(
                 simulator_action,
                 sampled_action=sampled_action,
                 safety_info={
-                    "requested_target_lane_id": int(target_lane),
-                    "executed_target_lane_id": int(target_lane),
+                    "requested_target_lane_id": int(target_lane_id),
+                    "executed_target_lane_id": int(target_lane_id),
                     "lane_change_blocked": False,
                     "lane_request_trace_id": None,
                 },
@@ -2956,7 +2929,7 @@ def train(simulator, policy):
             # action (KEEP=current lane; CHANGE=the instantaneous destination).
             # The actual collision penalty remains a separate terminal signal.
             predicted_collision_ttc = _predicted_collision_ttc_for_lane(
-                info.get("edm_pre_action_by_lane", {}), target_lane
+                info.get("edm_pre_action_by_lane", {}), target_lane_id
             )
             reward, reward_components = calculate_environment_reward(
                 collision, speed_after, speed_change, predicted_collision_ttc
@@ -3003,8 +2976,9 @@ def train(simulator, policy):
                     "vehicles_after": snapshot_simulator_vehicles(simulator),
                     "sampled_action": sampled_action.tolist(),
                     "lane_action_index": action_aux["lane_action_index"],
-                    "lane_action_delta": lane_delta,
-                    "target_lane": target_lane,
+                    "target_lane_id": target_lane_id,
+                    "target_lane": target_lane_id + 1,
+                    "target_lane_label": target_lane_id_to_label(target_lane_id),
                     "reward": reward,
                     "reward_components": reward_components,
                     "collision": collision,
