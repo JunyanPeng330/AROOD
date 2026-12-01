@@ -74,9 +74,9 @@ SIMULATOR_OFFROAD_TERMINAL = False
 INSTANT_LANE_CHANGE_MODE = True
 LANE_CHANGE_PROCESSING_STEPS = 0
 
-# --- Reward: normalized actual acceleration + actual collision penalty ---
-ACCELERATION_REWARD_MAX_MPS2 = 5.0
-COLLISION_PENALTY_MULTIPLIER = 5.0
+# --- Reward: acceleration utility + actual collision (matching Q_EDM.py) ---
+COLLISION_PENALTY_MULTIPLIER = 100.0
+ACCELERATION_REWARD_AT_OR_ABOVE_SPEED_LIMIT = 1.0
 
 # --- Vehicle geometry and EDM semantics ---
 VEHICLE_LENGTH_M = 5.0
@@ -201,6 +201,7 @@ if not 0.0 < SPEED_LIMIT_MPS:
 
 SIMULATION_DT_S = 1.0 / SIMULATION_FREQUENCY_HZ
 POLICY_DT_S = 1.0 / POLICY_FREQUENCY_HZ
+MAX_ACCELERATION_PER_POLICY_STEP_MPS = MAX_PHYSICAL_ACCELERATION_MPS2 * POLICY_DT_S
 VEHICLE_HALF_LENGTH_M = VEHICLE_LENGTH_M / 2.0
 SIMULATION_STEPS_PER_POLICY_STEP = SIMULATION_FREQUENCY_HZ // POLICY_FREQUENCY_HZ
 MAX_EPISODE_DURATION_S = MAX_EPISODE_STEPS * POLICY_DT_S
@@ -2780,20 +2781,27 @@ class EDMActorCritic(nn.Module):
         return log_prob, value
 
 
-def _arood_actual_reward(collision, actual_acceleration_mps2):
-    """Reward measured ego acceleration and penalize an actual collision."""
-    acceleration_reward = float(np.clip(
-        float(actual_acceleration_mps2) / max(ACCELERATION_REWARD_MAX_MPS2, 1e-6),
-        -1.0, 1.0
-    ))
-    collision_penalty = float(COLLISION_PENALTY_MULTIPLIER) if collision else 0.0
-    reward = acceleration_reward - collision_penalty
-    return float(reward), {
-        "actual_acceleration_mps2": float(actual_acceleration_mps2),
-        "acceleration_reward": acceleration_reward,
-        "collision_penalty": collision_penalty,
-        "predicted_risk_penalty": 0.0,
-        "total_reward": float(reward),
+def _arood_actual_reward(collision, speed_after_mps, speed_change_mps):
+    """Match Q_EDM.py: reward positive speed change and penalize actual collision."""
+    max_delta_v = max(MAX_ACCELERATION_PER_POLICY_STEP_MPS, 1e-8)
+    clipped_delta_v = float(np.clip(speed_change_mps, -max_delta_v, max_delta_v))
+    if float(speed_after_mps) >= SPEED_LIMIT_MPS:
+        acceleration_reward = ACCELERATION_REWARD_AT_OR_ABOVE_SPEED_LIMIT
+    else:
+        acceleration_reward = float(
+            (abs(clipped_delta_v) + clipped_delta_v) / (2.0 * max_delta_v)
+        )
+    collision_penalty = (
+        COLLISION_PENALTY_MULTIPLIER if collision else 0.0
+    )
+    reward = float(acceleration_reward - collision_penalty)
+    return reward, {
+        "acceleration_reward": float(acceleration_reward),
+        "collision_penalty": float(collision_penalty),
+        "speed_reward": 0.0,
+        "speed_change_mps": float(speed_change_mps),
+        "clipped_speed_change_mps": clipped_delta_v,
+        "total_reward": reward,
     }
 
 
@@ -2876,8 +2884,9 @@ def train(simulator, policy):
         "instant_lane_change_mode": INSTANT_LANE_CHANGE_MODE,
         "lane_change_processing_steps": LANE_CHANGE_PROCESSING_STEPS,
         "lane_evaluation_snapshot": "one synchronized instantaneous traffic snapshot shared by all three lane evaluators",
-        "reward_function": "clip(actual_ego_acceleration_mps2 / 5.0, -1.0, 1.0) - 5.0 * actual_collision",
-        "acceleration_reward_normalization_mps2": ACCELERATION_REWARD_MAX_MPS2,
+        "reward_function": "Q_EDM: positive_clipped_speed_change_normalized_by_max_policy_step_delta_v; reward=1.0_at_or_above_speed_limit; minus_actual_collision_penalty",
+        "max_acceleration_per_policy_step_mps": MAX_ACCELERATION_PER_POLICY_STEP_MPS,
+        "acceleration_reward_at_or_above_speed_limit": ACCELERATION_REWARD_AT_OR_ABOVE_SPEED_LIMIT,
         "collision_penalty": COLLISION_PENALTY_MULTIPLIER,
     }
     with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
@@ -2932,9 +2941,9 @@ def train(simulator, policy):
             collision = bool(info.get("collision", False))
             road_s_after = float(simulator._road_longitudinal_position(next_ego))
             distance = max(0.0, road_s_after - road_s_before)
-            actual_acceleration_mps2 = (speed_after - speed_before) / max(POLICY_DT_S, 1e-6)
+            speed_change_mps = speed_after - speed_before
             reward, reward_components = _arood_actual_reward(
-                collision, actual_acceleration_mps2
+                collision, speed_after, speed_change_mps
             )
 
             next_ego_state, next_slots, next_edm_eval = simulator.get_policy_inputs()
