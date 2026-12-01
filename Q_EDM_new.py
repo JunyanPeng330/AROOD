@@ -353,14 +353,14 @@ def _vehicle_overlaps_lane_corridor(road, vehicle, lane_index):
 # --- Experiment identity and outputs ---
 EXPERIMENT_NAME = "AROOD_EDM_ActorCritic"
 OUTPUT_DIR = "Q_EDM_AC_new"
-MODEL_PATH = os.path.join("policy", "Q_EDM_AC_new.pt")
-reward_path = os.path.join(OUTPUT_DIR, "training_return.png")
-METRICS_CSV_PATH = os.path.join(OUTPUT_DIR, "training_metrics.csv")
-METRICS_JSONL_PATH = os.path.join(OUTPUT_DIR, "training_metrics.jsonl")
-CONFIG_PATH = os.path.join(OUTPUT_DIR, "experiment_config.json")
-EPISODE_TRAJECTORY_PATH = os.path.join(OUTPUT_DIR, "episode_trajectories.jsonl")
-DIAGNOSTIC_LOG_PATH = os.path.join(OUTPUT_DIR, "diagnostics.jsonl")
-NEGATIVE_SPEED_FIRST_TRANSITION_PATH = os.path.join(OUTPUT_DIR, "negative_speed_transition.txt")
+MODEL_PATH = os.path.join("policy", "Q_EDM_AC_new2.pt")
+reward_path = os.path.join(OUTPUT_DIR, "training_return2.png")
+METRICS_CSV_PATH = os.path.join(OUTPUT_DIR, "training_metrics2.csv")
+METRICS_JSONL_PATH = os.path.join(OUTPUT_DIR, "training_metrics2.jsonl")
+CONFIG_PATH = os.path.join(OUTPUT_DIR, "experiment_config2.json")
+EPISODE_TRAJECTORY_PATH = os.path.join(OUTPUT_DIR, "episode_trajectories2.jsonl")
+DIAGNOSTIC_LOG_PATH = os.path.join(OUTPUT_DIR, "diagnostics2.jsonl")
+NEGATIVE_SPEED_FIRST_TRANSITION_PATH = os.path.join(OUTPUT_DIR, "negative_speed_transition2.txt")
 TRAJECTORY_RECORDING_ENABLED = os.environ.get("AROOD_RECORD_TRAJECTORIES", "2").strip().lower() not in {"0", "false", "no", "off"}
 TRAJECTORY_RUN_ID = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
@@ -426,8 +426,8 @@ TRAFFIC_REAR_SPAWN_MAX_M = TRAFFIC_REFERENCE_REAR_M + TRAFFIC_ENTRY_BUFFER_M
 MAX_SURROUNDING_TRAFFIC_VEHICLES = None
 TRAFFIC_TARGET_COUNT = None
 TRAFFIC_EXPECTED_REFERENCE_POPULATION = None
-TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE = 2
-TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE = 2
+TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE = 1
+TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE = 1
 TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE = 0
 MIN_INITIAL_GAP_M = 100.0
 MIN_INSERTION_GAP_M = 200.0
@@ -2798,15 +2798,15 @@ def calculate_environment_reward(collision, speed_after_mps, speed_change_mps,
     except (TypeError, ValueError):
         risk_ttc = float("inf")
     if np.isfinite(risk_ttc) and risk_ttc <= EDM_COLLISION_WARNING_TTC_S:
-        risk_fraction = 1.0 - float(np.clip(
-            max(0.0, risk_ttc) / max(EDM_COLLISION_WARNING_TTC_S, 1e-8), 0.0, 1.0))
-        predicted_collision_risk_penalty = PREDICTED_COLLISION_PENALTY_MAX * risk_fraction
+        #risk_fraction = 1.0 - float(np.clip(max(0.0, risk_ttc) / max(EDM_COLLISION_WARNING_TTC_S, 1e-8), 0.0, 1.0))
+        #predicted_collision_risk_penalty = PREDICTED_COLLISION_PENALTY_MAX * risk_fraction
+        predicted_collision_risk_penalty = COLLISION_PENALTY_MULTIPLIER
     else:
         predicted_collision_risk_penalty = 0.0
 
     collision_penalty = COLLISION_PENALTY_MULTIPLIER if collision else 0.0
 
-    reward = float(acceleration_reward - predicted_collision_risk_penalty)
+    reward = float(acceleration_reward - predicted_collision_risk_penalty - collision_penalty)
     return reward, {
         "acceleration_reward": float(acceleration_reward),
         "predicted_collision_risk_ttc_s": (
