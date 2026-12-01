@@ -2410,73 +2410,45 @@ def _encode_ego_state(self, obs=None):
     return state
 
 
-def _get_edm_features_ego_relative_lane_order(self):
-    """Return 12 features in ego-relative order: LEFT, CURRENT, RIGHT.
-
-    Each lane contributes FRONT TTC/GAP then REAR TTC/GAP. Resolve absolute
-    lane IDs from the ego's current lane on every call.
-    """
+def _get_edm_features_fixed_lane_order(self):
+    """Legacy diagnostic TTC/GAP features in fixed absolute Lane 1/2/3 order."""
     lane_metrics = self._min_ttc_by_lane()
-    ego_lane_id = int(self.env.unwrapped.vehicle.lane_index[2])
-    relative_lane_order = (
-        ("left", ego_lane_id + 1),
-        ("current", ego_lane_id),
-        ("right", ego_lane_id - 1),
-    )
     features = []
-    for _role, lane_id in relative_lane_order:
+    for lane_id in range(NUM_LANES):
         lane = lane_metrics.get(lane_id, {})
         for side in ("front", "rear"):
-            gap_key = f"{side}_gap"
-            ttc_key = f"{side}_ttc_buffer"
-            vehicle_key = f"{side}_vehicle_id"
-            # An empty slot receives the same maximum-normalized values as
-            # an unbounded TTC/GAP. Slot identity is retained separately in
-            # diagnostics; the Actor/Critic input sees maximum, not None.
-            if lane.get(vehicle_key) is None:
+            if lane.get(f"{side}_vehicle_id") is None:
                 features.extend([EDM_MISSING_VALUE, EDM_MISSING_VALUE])
                 continue
-            raw_ttc = float(lane.get(ttc_key, float("inf")))
-            raw_gap = float(lane.get(gap_key, float("inf")))
-            if not np.isfinite(raw_ttc):
-                normalized_ttc = 1.0
-            else:
-                normalized_ttc = float(np.clip(raw_ttc / EDM_TTC_INPUT_MAX_S, 0.0, 1.0))
-            if not np.isfinite(raw_gap):
-                normalized_gap = 1.0
-            else:
-                normalized_gap = float(np.clip(raw_gap / EDM_GAP_INPUT_MAX_M, -1.0, 1.0))
-            features.extend([normalized_ttc, normalized_gap])
+            raw_ttc = float(lane.get(f"{side}_ttc_buffer", float("inf")))
+            raw_gap = float(lane.get(f"{side}_gap", float("inf")))
+            features.extend([
+                _arood_safe_norm(raw_ttc, EDM_TTC_INPUT_MAX_S),
+                _arood_safe_norm(raw_gap, EDM_GAP_INPUT_MAX_M, signed=True),
+            ])
     result = np.asarray(features, dtype=np.float32)
     if result.shape != (EDM_FEATURE_DIM,) or not np.all(np.isfinite(result)):
-        raise RuntimeError(f"Invalid EDM feature vector: {result}")
+        raise RuntimeError(f"Invalid fixed-lane diagnostic feature vector: {result}")
     return result
 
 
 def _get_edm_slot_assignments(self):
-    """Diagnostic identities and signed positions for the six live slots."""
+    """Diagnostic front/rear identities in fixed absolute Lane 1/2/3 order."""
     metrics = self._min_ttc_by_lane()
-    ego_lane_id = int(self.env.unwrapped.vehicle.lane_index[2])
     assignments = {}
-    for role, lane_id in (
-        ("left", ego_lane_id + 1),
-        ("current", ego_lane_id),
-        ("right", ego_lane_id - 1),
-    ):
+    for lane_id in range(NUM_LANES):
+        lane_key = f"Lane {lane_id + 1}"
         lane = metrics.get(lane_id, {})
-        assignments[role] = {}
+        assignments[lane_key] = {}
         for side in ("front", "rear"):
             center_gap = float(lane.get(f"{side}_center_gap", float("inf")))
             maximum_relative_distance = (
                 TRAFFIC_REFERENCE_FRONT_M if side == "front"
                 else TRAFFIC_REFERENCE_REAR_M
             )
-            assignments[role][side] = {
-                "lane_id": lane_id if 0 <= lane_id < NUM_LANES else None,
+            assignments[lane_key][side] = {
+                "lane_id": lane_id,
                 "vehicle_uid": lane.get(f"{side}_vehicle_uid"),
-                # Empty/unbounded distance is represented by the maximum
-                # reference distance. Vehicle identity remains None only when
-                # no vehicle actually occupies the slot.
                 "relative_longitudinal_m": (
                     min(abs(center_gap), maximum_relative_distance)
                     if np.isfinite(center_gap) else maximum_relative_distance
@@ -2485,10 +2457,10 @@ def _get_edm_slot_assignments(self):
     return assignments
 
 
-# Actor and Critic receive identical, freshly selected ego-relative EDM slots.
+# The active Actor/Critic path receives six ego features plus twelve processed EDM features.
 HighwaySimulator._encode_state = _encode_ego_state
-HighwaySimulator.get_critic_edm_features = _get_edm_features_ego_relative_lane_order
-HighwaySimulator.get_edm_features = _get_edm_features_ego_relative_lane_order
+HighwaySimulator.get_critic_edm_features = _get_edm_features_fixed_lane_order
+HighwaySimulator.get_edm_features = _get_edm_features_fixed_lane_order
 HighwaySimulator.get_edm_slot_assignments = _get_edm_slot_assignments
 
 # Preserve the original ADT traffic manager and its boundary-only replenishment.
