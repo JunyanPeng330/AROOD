@@ -1,10 +1,13 @@
-"""AROOD: instantaneous lane-benefit EDM with RL lane and acceleration control.
+"""AROOD: processed lane-opportunity EDM with RL lane and acceleration control.
 
-Three deterministic lane evaluators estimate instantaneous driving benefit
-using gaps, relative speeds, TTC, and a two-second following-distance reference.
-The RL Actor independently selects an absolute lane and direct acceleration.
-EDM is informational only: it never masks actions, predicts trajectories,
-prescribes a target speed, or supervises learning.
+Three deterministic evaluators, ordered by fixed absolute Lane 1 / Lane 2 /
+Lane 3 IDs, estimate each lane's acceleration opportunity and subsequent
+following condition. The neural network receives only six ego-state features
+and twelve processed EDM features; raw surrounding-vehicle slots remain
+simulator-side inputs to the EDM and are not policy inputs.
+The RL Actor independently selects an absolute lane ID and direct acceleration.
+EDM is informational only: it never masks actions, overrides decisions,
+or contributes to the reward.
 """
 
 import torch.nn as nn
@@ -86,7 +89,7 @@ EDM_TTC_INPUT_MAX_S = 30.0
 EDM_GAP_INPUT_MAX_M = 1000.0
 EDM_MISSING_VALUE = 1.0                 # Empty/unbounded slots use the maximum normalized value
 EDM_LANE_COUNT = NUM_LANES
-EDM_FEATURES_PER_LANE = 4                # front TTC, front GAP, rear TTC, rear GAP
+EDM_FEATURES_PER_LANE = 4                # acceleration time, potential speed, following speed, M
 EDM_FEATURE_DIM = EDM_LANE_COUNT * EDM_FEATURES_PER_LANE
 EGO_STATE_DIM = 6                        # speed, acceleration, 3-lane one-hot, episode progress
 STATE_DIM = EGO_STATE_DIM
@@ -172,16 +175,16 @@ NUM_SURROUNDING_VEHICLES = 6
 VEHICLE_FEATURES = 7
 NUM_VEHICLE_ROWS = NUM_SURROUNDING_VEHICLES + 1
 
-# --- Instantaneous lane-benefit EDM and direct RL action policy ---
-# Per lane: front TTC, front GAP, rear TTC, rear GAP,
-# two-second following-distance margin M, and estimated steady following speed.
+# --- Processed lane-opportunity EDM and direct RL action policy ---
+# Fixed absolute order: Lane 1 (policy ID 0), Lane 2 (ID 1), Lane 3 (ID 2).
+# Per lane: acceleration time, potential speed, following speed, and M.
 FOLLOWING_TIME_HEADWAY_S = 2.0
-EDM_LANE_FEATURES = 6
+EDM_LANE_FEATURES = 4
 INSTANT_EDM_FEATURE_DIM = NUM_LANES * EDM_LANE_FEATURES
+EDM_ACCELERATION_TIME_MAX_S = SPEED_LIMIT_MPS / MAX_PHYSICAL_ACCELERATION_MPS2
+EDM_FEATURE_ORDER = ("acceleration_time", "potential_speed", "following_speed", "following_margin_M")
 N_STEP_RETURN_HORIZON = 8
-SLOT_FEATURES_PER_SLOT = 4
-SIX_SLOT_FEATURE_DIM = 6 * SLOT_FEATURES_PER_SLOT
-POLICY_INPUT_DIM = EGO_STATE_DIM + SIX_SLOT_FEATURE_DIM + INSTANT_EDM_FEATURE_DIM
+POLICY_INPUT_DIM = EGO_STATE_DIM + INSTANT_EDM_FEATURE_DIM
 ACCELERATION_LOG_STD_INIT = -0.5
 
 
@@ -2536,54 +2539,70 @@ def _arood_safe_norm(value, maximum, signed=False):
 
 
 def _arood_evaluate_instantaneous_edm(self, lane_metrics=None):
-    """Estimate instantaneous driving benefit for each absolute lane.
+    """Estimate processed opportunities in fixed absolute Lane 1/2/3 order.
 
-    The two-second following principle is used only as a descriptive reference:
-        desired_gap = 2 seconds * front-vehicle speed
-        M = measured front gap - desired_gap
-
-    The estimated steady following speed is the current front-vehicle speed.
-    If no front vehicle is present, the lane is treated as unbounded in front
-    for this estimate. These values are observations, never action constraints.
+    Per lane: normalized acceleration duration, potential speed, estimated
+    following speed, and current following margin M. M is the current front
+    bumper gap minus a two-second headway at the front vehicle's speed.
+    Maximum ego acceleration is assumed until M is consumed or the speed
+    limit is reached. Raw traffic measurements stay inside this evaluator.
     """
     ego = self.env.unwrapped.vehicle
     ego_lane = int(ego.lane_index[2])
-    ego_speed = max(0.0, float(ego.speed))
+    ego_speed = float(np.clip(max(0.0, float(ego.speed)), 0.0, SPEED_LIMIT_MPS))
+    acceleration = max(float(MAX_PHYSICAL_ACCELERATION_MPS2), 1e-6)
+    time_to_speed_limit = max(0.0, (SPEED_LIMIT_MPS - ego_speed) / acceleration)
     metrics = self._min_ttc_by_lane() if lane_metrics is None else lane_metrics
-    lane_results = []
-    flattened = []
+    lane_results, flattened = [], []
 
     for lane_id in range(NUM_LANES):
         values = metrics.get(lane_id, {})
         front_gap = float(values.get("front_gap", float("inf")))
-        rear_gap = float(values.get("rear_gap", float("inf")))
         front_speed_value = values.get("front_speed")
         has_front = (
             front_speed_value is not None
             and np.isfinite(float(front_speed_value))
+            and np.isfinite(front_gap)
         )
-        estimated_following_speed = (
-            max(0.0, float(front_speed_value)) if has_front else None
-        )
-        if has_front and np.isfinite(front_gap):
-            reference_gap = FOLLOWING_TIME_HEADWAY_S * estimated_following_speed
+
+        if has_front:
+            front_speed = float(np.clip(float(front_speed_value), 0.0, SPEED_LIMIT_MPS))
+            reference_gap = FOLLOWING_TIME_HEADWAY_S * front_speed
             following_margin = front_gap - reference_gap
+            if following_margin <= 0.0 or time_to_speed_limit <= 0.0:
+                time_to_following = 0.0
+            else:
+                relative_speed = ego_speed - front_speed
+                discriminant = max(
+                    0.0,
+                    relative_speed * relative_speed + 2.0 * acceleration * following_margin,
+                )
+                time_to_following = max(
+                    0.0,
+                    (-relative_speed + math.sqrt(discriminant)) / acceleration,
+                )
+            acceleration_time = min(time_to_following, time_to_speed_limit)
+            potential_speed = min(
+                SPEED_LIMIT_MPS, ego_speed + acceleration * acceleration_time
+            )
+            following_speed = front_speed
+            following_phase_reached = time_to_following <= time_to_speed_limit + 1e-9
         else:
+            # No front vehicle: free-flow acceleration is available up to the speed limit.
+            front_speed = None
             reference_gap = None
             following_margin = float("inf")
+            time_to_following = None
+            acceleration_time = time_to_speed_limit
+            potential_speed = SPEED_LIMIT_MPS
+            following_speed = SPEED_LIMIT_MPS
+            following_phase_reached = False
 
-        front_ttc = float(values.get("front_ttc_buffer", float("inf")))
-        rear_ttc = float(values.get("rear_ttc_buffer", float("inf")))
         lane_features = [
-            _arood_safe_norm(front_ttc, EDM_TTC_INPUT_MAX_S),
-            _arood_safe_norm(front_gap, EDM_GAP_INPUT_MAX_M),
-            _arood_safe_norm(rear_ttc, EDM_TTC_INPUT_MAX_S),
-            _arood_safe_norm(rear_gap, EDM_GAP_INPUT_MAX_M),
+            _arood_safe_norm(acceleration_time, EDM_ACCELERATION_TIME_MAX_S),
+            _arood_safe_norm(potential_speed, SPEED_LIMIT_MPS),
+            _arood_safe_norm(following_speed, SPEED_LIMIT_MPS),
             _arood_safe_norm(following_margin, EDM_GAP_INPUT_MAX_M, signed=True),
-            (
-                _arood_safe_norm(estimated_following_speed, SPEED_LIMIT_MPS)
-                if has_front else 1.0
-            ),
         ]
         flattened.extend(lane_features)
         lane_results.append({
@@ -2591,101 +2610,61 @@ def _arood_evaluate_instantaneous_edm(self, lane_metrics=None):
             "lane_label": f"Lane {lane_id + 1}",
             "absolute_lane_id": lane_id,
             "is_ego_current_lane": bool(lane_id == ego_lane),
-            "front_ttc_s": front_ttc,
-            "rear_ttc_s": rear_ttc,
-            "front_gap_m": front_gap,
-            "rear_gap_m": rear_gap,
-            "front_relative_speed_mps": (
-                ego_speed - float(front_speed_value) if has_front else None
-            ),
-            "rear_relative_speed_mps": (
-                float(values["rear_speed"]) - ego_speed
-                if values.get("rear_speed") is not None else None
-            ),
-            "front_speed_mps": (
-                float(front_speed_value) if has_front else None
-            ),
+            "front_vehicle_present": bool(has_front),
+            "front_gap_m": front_gap if has_front else None,
+            "front_speed_mps": front_speed,
             "two_second_reference_gap_m": reference_gap,
-            "following_distance_margin_m": following_margin,
-            "estimated_steady_following_speed_mps": estimated_following_speed,
+            "following_distance_margin_M_m": following_margin,
+            "acceleration_time_s": float(acceleration_time),
+            "time_to_following_condition_s": (
+                float(time_to_following) if time_to_following is not None else None
+            ),
+            "time_to_speed_limit_s": float(time_to_speed_limit),
+            "following_phase_reached_before_speed_limit": bool(following_phase_reached),
+            "potential_speed_mps": float(potential_speed),
+            "estimated_following_speed_mps": float(following_speed),
             "features": lane_features,
         })
 
     feature_array = np.asarray(flattened, dtype=np.float32)
     if feature_array.shape != (INSTANT_EDM_FEATURE_DIM,) or not np.all(np.isfinite(feature_array)):
-        raise RuntimeError("Instantaneous EDM produced an invalid feature vector.")
+        raise RuntimeError("Processed lane-opportunity EDM produced an invalid feature vector.")
     return {
         "ego_lane_id": ego_lane,
         "ego_speed_mps": ego_speed,
         "lane_order": [f"Lane {i + 1}" for i in range(NUM_LANES)],
+        "feature_order_per_lane": list(EDM_FEATURE_ORDER),
         "lanes": lane_results,
         "features": feature_array,
         "lane_metrics_snapshot": metrics,
     }
 
 
-def _arood_six_nearest_slot_features(self, lane_metrics=None):
-    """Six live nearest slots in fixed order: Lane 1/2/3 x FRONT/REAR."""
-    ego = self.env.unwrapped.vehicle
-    ego_lane = int(ego.lane_index[2])
-    ego_speed = max(0.0, float(ego.speed))
-    metrics = self._min_ttc_by_lane() if lane_metrics is None else lane_metrics
-    result = []
-    for lane_id in range(NUM_LANES):
-        values = metrics.get(lane_id, {})
-        for side in ("front", "rear"):
-            vehicle_id = values.get(f"{side}_vehicle_id")
-            gap = float(values.get(f"{side}_gap", float("inf")))
-            other_speed = values.get(f"{side}_speed")
-            ttc = float(values.get(f"{side}_ttc_buffer", float("inf")))
-            if lane_id not in range(NUM_LANES) or vehicle_id is None:
-                result.extend([0.0, 1.0, 0.0, 1.0])
-                continue
-            relative_speed = (
-                float(other_speed) - ego_speed if other_speed is not None else 0.0
-            )
-            result.extend([
-                1.0,
-                _arood_safe_norm(gap, EDM_GAP_INPUT_MAX_M),
-                _arood_safe_norm(relative_speed, SPEED_LIMIT_MPS, signed=True),
-                _arood_safe_norm(ttc, EDM_TTC_INPUT_MAX_S),
-            ])
-    array = np.asarray(result, dtype=np.float32)
-    if array.shape != (SIX_SLOT_FEATURE_DIM,) or not np.all(np.isfinite(array)):
-        raise RuntimeError("Six-nearest-slot encoder produced invalid features.")
-    return array
-
-
 def _arood_get_policy_inputs(self):
-    """Refresh ego reference once, then share the same snapshot across EDM heads."""
+    """Return ego state and processed EDM only; raw traffic remains simulator-side."""
     ego_state = self._encode_state()
     metrics = self._min_ttc_by_lane()
-    slots = _arood_six_nearest_slot_features(self, metrics)
     evaluation = _arood_evaluate_instantaneous_edm(self, metrics)
-    return ego_state, slots, evaluation
+    return ego_state, evaluation
 
 
 HighwaySimulator.evaluate_instantaneous_edm = _arood_evaluate_instantaneous_edm
-HighwaySimulator.get_six_nearest_slot_features = _arood_six_nearest_slot_features
 HighwaySimulator.get_policy_inputs = _arood_get_policy_inputs
 HighwaySimulator.get_edm_features = lambda self: _arood_evaluate_instantaneous_edm(self)["features"]
 
 
-def _instantaneous_policy_input(ego_state, six_slots, edm_features):
+def _instantaneous_policy_input(ego_state, edm_features):
     arrays = [
         np.asarray(ego_state, dtype=np.float32).reshape(-1),
-        np.asarray(six_slots, dtype=np.float32).reshape(-1),
         np.asarray(edm_features, dtype=np.float32).reshape(-1),
     ]
-    expected = (EGO_STATE_DIM, SIX_SLOT_FEATURE_DIM, INSTANT_EDM_FEATURE_DIM)
-    if tuple(len(item) for item in arrays) != expected:
-        raise ValueError(
-            f"Instantaneous policy input dimensions mismatch: "
-            f"{tuple(len(item) for item in arrays)} != {expected}"
-        )
+    expected = (EGO_STATE_DIM, INSTANT_EDM_FEATURE_DIM)
+    actual = tuple(len(item) for item in arrays)
+    if actual != expected:
+        raise ValueError(f"Processed policy input dimensions mismatch: {actual} != {expected}")
     joined = np.concatenate(arrays).astype(np.float32)
     if not np.all(np.isfinite(joined)):
-        raise ValueError("Non-finite value in instantaneous policy input.")
+        raise ValueError("Non-finite value in processed policy input.")
     return joined
 
 
@@ -2711,15 +2690,15 @@ class EDMActorCritic(nn.Module):
         )
         self.optimizer = Adam(self.parameters(), lr=POLICY_LR)
 
-    def latent(self, ego_state, six_slots, edm_features):
-        vector = _instantaneous_policy_input(ego_state, six_slots, edm_features)
+    def latent(self, ego_state, edm_features):
+        vector = _instantaneous_policy_input(ego_state, edm_features)
         return self.encoder(
             torch.as_tensor(vector, dtype=torch.float32, device=DEVICE).unsqueeze(0)
         )
 
-    def value(self, ego_state, six_slots, edm_features):
+    def value(self, ego_state, edm_features):
         return self.critic_head(
-            self.latent(ego_state, six_slots, edm_features)
+            self.latent(ego_state, edm_features)
         ).squeeze(-1)
 
     def _distributions(self, latent, target_lane_index=None):
@@ -2742,8 +2721,8 @@ class EDMActorCritic(nn.Module):
         correction = torch.log(1.0 - tanh_value.pow(2) + 1e-6)
         return log_prob - correction
 
-    def act(self, ego_state, six_slots, edm_evaluation, deterministic=False):
-        latent = self.latent(ego_state, six_slots, edm_evaluation["features"])
+    def act(self, ego_state, edm_evaluation, deterministic=False):
+        latent = self.latent(ego_state, edm_evaluation["features"])
         lane_dist, acceleration_dist, _ = self._distributions(latent)
         lane_index = (
             torch.argmax(lane_dist.logits, dim=-1)
@@ -2764,9 +2743,9 @@ class EDMActorCritic(nn.Module):
             "log_probability": float(log_prob[0].detach().cpu().item()),
         }
 
-    def evaluate_sample(self, ego_state, six_slots, edm_features,
+    def evaluate_sample(self, ego_state, edm_features,
                         target_lane_index, pre_tanh_acceleration):
-        latent = self.latent(ego_state, six_slots, edm_features)
+        latent = self.latent(ego_state, edm_features)
         lane_dist, acceleration_dist, lane_index = self._distributions(
             latent, [int(target_lane_index)]
         )
@@ -2828,12 +2807,11 @@ def _arood_update_episode_nstep(policy, transitions):
         if not terminal and bootstrap_item is not None:
             accumulated += discount * float(policy.value(
                 bootstrap_item["next_ego"],
-                bootstrap_item["next_slots"],
                 bootstrap_item["next_edm"]
             ).detach().cpu().item())
 
         log_prob, value = policy.evaluate_sample(
-            item["ego"], item["slots"], item["edm"],
+            item["ego"], item["edm"],
             item["target_lane_index"],
             item["pre_tanh_acceleration"],
         )
@@ -2862,28 +2840,33 @@ def train(simulator, policy):
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     os.makedirs(os.path.dirname(MODEL_PATH) or ".", exist_ok=True)
     config = {
-        "architecture": "instantaneous_lane_benefit_EDM_with_RL_absolute_lane_and_direct_acceleration",
-        "observation": "ego_state_plus_six_nearest_vehicle_slots_plus_three_lane_instantaneous_EDM",
-        "edm": "instantaneous front/rear TTC and GAP, two-second following-distance margin M, and estimated steady following speed",
+        "architecture": "processed_lane_opportunity_EDM_with_RL_absolute_lane_and_direct_acceleration",
+        "observation": "six_ego_state_features_plus_twelve_processed_EDM_features_in_fixed_Lane_1_Lane_2_Lane_3_order",
+        "edm": "per lane: normalized acceleration duration, potential speed, estimated following speed, and current two-second following margin M",
+        "lane_id_order": {"Lane 1": 0, "Lane 2": 1, "Lane 3": 2},
+        "edm_feature_order_per_lane": list(EDM_FEATURE_ORDER),
         "following_time_headway_s": FOLLOWING_TIME_HEADWAY_S,
-        "following_distance_margin": "M = front_bumper_gap - 2_seconds * current_front_vehicle_speed",
-        "steady_speed_estimate": "current front-vehicle speed when present; no-front case is represented as an unbounded lane opportunity, not a prescribed speed",
+        "following_distance_margin": "M = current_front_bumper_gap - 2_seconds * front_vehicle_speed",
+        "acceleration_opportunity_model": "constant maximum ego acceleration until the two-second following margin is consumed or the speed limit is reached",
+        "following_speed_estimate": "front-vehicle speed when present; otherwise speed limit as free-flow speed",
+        "raw_surrounding_vehicle_data_to_network": False,
         "rl_action": "absolute_target_lane_id_0_1_2_and_direct_normalized_acceleration",
         "physical_controller": "none; RL acceleration is passed directly to native vehicle dynamics",
         "edm_action_mask": False,
         "edm_action_override": False,
         "edm_predictive_rollouts": False,
+        "fast_rear_vehicles_introduced": False,
         "edm_reward_penalty": False,
         "n_step_return_horizon": N_STEP_RETURN_HORIZON,
         "ego_state_dimension": EGO_STATE_DIM,
-        "six_nearest_slot_dimension": SIX_SLOT_FEATURE_DIM,
-        "instantaneous_edm_dimension": INSTANT_EDM_FEATURE_DIM,
+        "raw_vehicle_slot_dimension_to_network": 0,
+        "processed_edm_dimension": INSTANT_EDM_FEATURE_DIM,
         "policy_input_dimension": POLICY_INPUT_DIM,
         "simulator_frequency_hz": SIMULATION_FREQUENCY_HZ,
         "policy_frequency_hz": POLICY_FREQUENCY_HZ,
         "instant_lane_change_mode": INSTANT_LANE_CHANGE_MODE,
         "lane_change_processing_steps": LANE_CHANGE_PROCESSING_STEPS,
-        "lane_evaluation_snapshot": "one synchronized instantaneous traffic snapshot shared by all three lane evaluators",
+        "lane_evaluation_snapshot": "one synchronized snapshot evaluated in fixed absolute Lane 1 / Lane 2 / Lane 3 order",
         "reward_function": "Q_EDM: positive_clipped_speed_change_normalized_by_max_policy_step_delta_v; reward=1.0_at_or_above_speed_limit; minus_actual_collision_penalty",
         "max_acceleration_per_policy_step_mps": MAX_ACCELERATION_PER_POLICY_STEP_MPS,
         "acceleration_reward_at_or_above_speed_limit": ACCELERATION_REWARD_AT_OR_ABOVE_SPEED_LIMIT,
@@ -2894,11 +2877,11 @@ def train(simulator, policy):
 
     episode_rows, reward_history = [], []
     for episode in range(NUM_ONLINE_EPISODES):
-        simulator._trace_phase = "instantaneous_edm_rl_lane_acceleration"
+        simulator._trace_phase = "processed_lane_opportunity_edm_rl_lane_acceleration"
         simulator._trace_episode = episode + 1
         simulator.reset(seed=SEED + episode)
-        ego_state, slots, edm_eval = simulator.get_policy_inputs()
-        record_episode_start(simulator, "instantaneous_edm_rl_lane_acceleration", episode + 1, ego_state)
+        ego_state, edm_eval = simulator.get_policy_inputs()
+        record_episode_start(simulator, "processed_lane_opportunity_edm_rl_lane_acceleration", episode + 1, ego_state)
 
         transitions = []
         episode_return = speed_sum = safe_distance = 0.0
@@ -2914,7 +2897,7 @@ def train(simulator, policy):
 
             # RL directly chooses the absolute lane and acceleration.
             # EDM is observation-only and does not mask or override either action.
-            decision = policy.act(ego_state, slots, edm_eval, deterministic=False)
+            decision = policy.act(ego_state, edm_eval, deterministic=False)
             target_lane_index = int(decision["target_lane_index"])
             target_lane = target_lane_index
             normalized_acceleration = float(decision["acceleration"])
@@ -2946,7 +2929,7 @@ def train(simulator, policy):
                 collision, speed_after, speed_change_mps
             )
 
-            next_ego_state, next_slots, next_edm_eval = simulator.get_policy_inputs()
+            next_ego_state, next_edm_eval = simulator.get_policy_inputs()
             next_edm = next_edm_eval["features"]
             if not collision:
                 safe_distance += distance
@@ -2960,14 +2943,12 @@ def train(simulator, policy):
 
             transitions.append({
                 "ego": ego_state.copy(),
-                "slots": slots.copy(),
                 "edm": edm_eval["features"].copy(),
                 "target_lane_index": target_lane_index,
                 "pre_tanh_acceleration": decision["pre_tanh_acceleration"],
                 "reward": reward,
                 "done": bool(done),
                 "next_ego": next_ego_state.copy(),
-                "next_slots": next_slots.copy(),
                 "next_edm": next_edm.copy(),
             })
 
@@ -2976,14 +2957,12 @@ def train(simulator, policy):
                     "record_type": "transition",
                     "schema_version": 3,
                     "run_id": TRAJECTORY_RUN_ID,
-                    "phase": "instantaneous_edm_rl_lane_acceleration",
+                    "phase": "processed_lane_opportunity_edm_rl_lane_acceleration",
                     "episode_number": episode + 1,
                     "step": steps,
                     "ego_position_before_xy_m": next((v["position_xy_m"] for v in vehicles_before if v.get("is_ego")), None),
                     "ego_state_before": ego_state.tolist(),
                     "ego_state_after": next_ego_state.tolist(),
-                    "six_nearest_slots_before": slots.tolist(),
-                    "six_nearest_slots_after": next_slots.tolist(),
                     "edm_lane_evaluations": edm_eval["lanes"],
                     "edm_features_before": edm_eval["features"].tolist(),
                     "edm_features_after": next_edm.tolist(),
@@ -3001,7 +2980,7 @@ def train(simulator, policy):
                     "done": bool(done),
                 })
 
-            ego_state, slots, edm_eval = next_ego_state, next_slots, next_edm_eval
+            ego_state, edm_eval = next_ego_state, next_edm_eval
             if done:
                 break
 
@@ -3070,9 +3049,9 @@ def main():
     print("PyTorch:", torch.__version__)
     print("Device:", DEVICE)
     print(
-        "AROOD architecture: instantaneous three-lane driving-benefit EDM; "
-        "six nearest vehicle slots; RL absolute-lane selection and direct acceleration; "
-        "no EDM action mask, prediction, controller, or reward penalty."
+        "AROOD architecture: processed three-lane opportunity EDM; "
+        "ego state plus processed lane features only; RL absolute-lane selection "
+        "and direct acceleration; no EDM action mask, override, or reward penalty."
     )
     print(
         f"Timing: simulator={SIMULATION_FREQUENCY_HZ}Hz, policy={POLICY_FREQUENCY_HZ}Hz, "
@@ -3082,8 +3061,8 @@ def main():
     simulator = create_highway_simulator()
     policy = EDMActorCritic().to(DEVICE)
     print(
-        f"Input dimensions: ego={EGO_STATE_DIM}, six_slots={SIX_SLOT_FEATURE_DIM}, "
-        f"instantaneous_EDM={INSTANT_EDM_FEATURE_DIM}, total={POLICY_INPUT_DIM}."
+        f"Input dimensions: ego={EGO_STATE_DIM}, raw_vehicle_slots=0, "
+        f"processed_EDM={INSTANT_EDM_FEATURE_DIM}, total={POLICY_INPUT_DIM}."
     )
     train(simulator, policy)
 
