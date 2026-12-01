@@ -14,7 +14,6 @@ import time
 import math
 import matplotlib.pyplot as plt
 import random
-from collections import deque, Counter
 import numpy as np
 import torch
 import json
@@ -68,6 +67,15 @@ POLICY_FREQUENCY_HZ = 5                 # Agent decisions per second
 NUM_LANES = 3
 SPEED_LIMIT_MPS = 40.0
 MAX_PHYSICAL_ACCELERATION_MPS2 = 5.0
+SIMULATOR_STEERING_LIMIT_RAD = math.radians(10.0)
+OBSERVATION_X_RANGE_M = 1000.0
+OBSERVATION_Y_RANGE_M = 12.0
+OBSERVATION_VX_RANGE_MPS = 40.0
+OBSERVATION_VY_RANGE_MPS = 10.0
+SIMULATOR_OBSERVATION_ABSOLUTE = False
+SIMULATOR_OBSERVATION_NORMALIZE = True
+SIMULATOR_OBSERVATION_ORDER = "sorted"
+SIMULATOR_OFFROAD_TERMINAL = False
 INSTANT_LANE_CHANGE_MODE = True
 LANE_CHANGE_PROCESSING_STEPS = 0
 
@@ -440,9 +448,9 @@ def _vehicle_length_width(vehicle):
     except (TypeError, ValueError):
         length = VEHICLE_LENGTH_M
     try:
-        width = float(getattr(vehicle, "WIDTH", getattr(vehicle, "width", 2.0)))
+        width = float(getattr(vehicle, "WIDTH", getattr(vehicle, "width", VEHICLE_WIDTH_M)))
     except (TypeError, ValueError):
-        width = 2.0
+        width = VEHICLE_WIDTH_M
     if not np.isfinite(length) or length <= 0.0:
         length = VEHICLE_LENGTH_M
     if not np.isfinite(width) or width <= 0.0:
@@ -722,18 +730,18 @@ class HighwaySimulator:
                     "vehicles_count": NUM_VEHICLE_ROWS,
                     "features": ["presence", "x", "y", "vx", "vy", "cos_h", "sin_h"],
                     "features_range": {
-                        "x": [-1000.0, 1000.0],
-                        "y": [-12.0, 12.0],
-                        "vx": [-40.0, 40.0],
-                        "vy": [-10.0, 10.0],
+                        "x": [-OBSERVATION_X_RANGE_M, OBSERVATION_X_RANGE_M],
+                        "y": [-OBSERVATION_Y_RANGE_M, OBSERVATION_Y_RANGE_M],
+                        "vx": [-OBSERVATION_VX_RANGE_MPS, OBSERVATION_VX_RANGE_MPS],
+                        "vy": [-OBSERVATION_VY_RANGE_MPS, OBSERVATION_VY_RANGE_MPS],
                     },
-                    "absolute": False,
-                    "normalize": True,
-                    "order": "sorted",
+                    "absolute": SIMULATOR_OBSERVATION_ABSOLUTE,
+                    "normalize": SIMULATOR_OBSERVATION_NORMALIZE,
+                    "order": SIMULATOR_OBSERVATION_ORDER,
                 },
                 "action": {"type": "ContinuousAction",
-                "acceleration_range": [-5.0, 5.0],
-                "steering_range": [-0.1745329, 0.1745329],
+                "acceleration_range": [-MAX_PHYSICAL_ACCELERATION_MPS2, MAX_PHYSICAL_ACCELERATION_MPS2],
+                "steering_range": [-SIMULATOR_STEERING_LIMIT_RAD, SIMULATOR_STEERING_LIMIT_RAD],
                 },
 
                 "lanes_count": NUM_LANES,
@@ -741,10 +749,10 @@ class HighwaySimulator:
                 # population manager after reset; disable HighwayEnv random cars.
                 "vehicles_count": 0,
                 "duration": MAX_EPISODE_DURATION_S,
-                "offroad_terminal": False,
+                "offroad_terminal": SIMULATOR_OFFROAD_TERMINAL,
 
-                # HighwayEnv advances an integer number of physical updates per
-                # policy action: 10 Hz / 5 Hz = 2 simulator updates per decision.
+                # HighwayEnv advances an integer number of physical updates per policy action;
+                # the exact ratio is derived from the two frequency settings above.
                 "simulation_frequency": simulation_frequency,
                 "policy_frequency": policy_frequency,
 
