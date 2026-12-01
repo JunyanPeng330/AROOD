@@ -28,11 +28,6 @@ from highway_env.vehicle.kinematics import Vehicle
 # CONFIGURATION — edit this section only
 # ============================================================
 
-# ============================================================
-# 1. ALL EXPERIMENT CONFIGURATION
-# Edit this section only. Derived values are calculated below.
-# ============================================================
-
 # --- Experiment identity and outputs ---
 OUTPUT_DIR = "AROOD_EDM"
 MODEL_PATH = os.path.join("policy", "AROOD_EDM.pt")
@@ -79,7 +74,7 @@ SIMULATOR_OFFROAD_TERMINAL = False
 INSTANT_LANE_CHANGE_MODE = True
 LANE_CHANGE_PROCESSING_STEPS = 0
 
-# --- Reward: acceleration utility + selected-lane predicted risk + actual collision ---
+# --- Reward: safe progress utility + predictive EDM risk + actual collision ---
 EDM_COLLISION_WARNING_TTC_S = 3.0
 PREDICTED_COLLISION_PENALTY_MAX = 2.0
 COLLISION_PENALTY_MULTIPLIER = 10.0
