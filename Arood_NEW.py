@@ -213,13 +213,10 @@ SIMULATION_DT_S = 1.0 / SIMULATION_FREQUENCY_HZ
 POLICY_DT_S = 1.0 / POLICY_FREQUENCY_HZ
 SIMULATION_STEPS_PER_POLICY_STEP = SIMULATION_FREQUENCY_HZ // POLICY_FREQUENCY_HZ
 MAX_EPISODE_DURATION_S = MAX_EPISODE_STEPS * POLICY_DT_S
-DISCOUNT_TIME_CONSTANT_S = float("inf") if GAMMA == 1.0 else -POLICY_DT_S / math.log(GAMMA)
-MAX_ACCELERATION_PER_POLICY_STEP_MPS = MAX_PHYSICAL_ACCELERATION_MPS2 * POLICY_DT_S
 
 # Compatibility aliases required by the retained HighwayEnv/ADT implementation.
 SPEED_LIMIT = SPEED_LIMIT_MPS
 MAX_PHYSICAL_ACCELERATION = MAX_PHYSICAL_ACCELERATION_MPS2
-MAX_ACCELERATION_PER_STEP_MPS = MAX_ACCELERATION_PER_POLICY_STEP_MPS
 MAX_STEPS = MAX_EPISODE_STEPS
 simulation_frequency = SIMULATION_FREQUENCY_HZ
 policy_frequency = POLICY_FREQUENCY_HZ
@@ -626,12 +623,74 @@ def record_episode_start(simulator, phase, episode_number, initial_state):
     }
     append_trajectory_record(record)
 
-class HighwaySimulator:
-    """Highway-env wrapper with ADT traffic and six ego observation slots.
 
-    The Actor observation contains vehicle kinematics and ego-relative context.
-    Instantaneous TTC/GAP features for current, left and right lane roles are
-    exposed separately through get_critic_edm_features() for the Critic only.
+def append_trajectory_record(record):
+    """Append and flush one strict-JSON trajectory record."""
+    if not TRAJECTORY_RECORDING_ENABLED:
+        return
+    try:
+        os.makedirs(os.path.dirname(EPISODE_TRAJECTORY_PATH) or ".", exist_ok=True)
+        with open(EPISODE_TRAJECTORY_PATH, "a", encoding="utf-8") as archive:
+            archive.write(json.dumps(
+                _trajectory_jsonable(record),
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ) + "\n")
+            archive.flush()
+    except (OSError, TypeError, ValueError) as exc:
+        print(
+            "[TRAJECTORY RECORD WARNING]",
+            f"error={exc}",
+            f"path={EPISODE_TRAJECTORY_PATH}",
+        )
+
+
+def write_diagnostic_event(event, simulator=None, **fields):
+    """Write a diagnostic event without interrupting RL if logging fails."""
+    record = {
+        "record_type": "diagnostic_event",
+        "schema_version": 1,
+        "run_id": TRAJECTORY_RUN_ID,
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "event": str(event),
+        "phase": getattr(simulator, "_trace_phase", None) if simulator is not None else None,
+        "episode": getattr(simulator, "_trace_episode", None) if simulator is not None else None,
+        "simulator_step": getattr(simulator, "step_count", None) if simulator is not None else None,
+    }
+    record.update(fields)
+    try:
+        os.makedirs(os.path.dirname(DIAGNOSTIC_LOG_PATH) or ".", exist_ok=True)
+        with open(DIAGNOSTIC_LOG_PATH, "a", encoding="utf-8") as log_file:
+            log_file.write(json.dumps(
+                _trajectory_jsonable(record),
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ) + "\n")
+            log_file.flush()
+    except (OSError, TypeError, ValueError) as exc:
+        print(
+            "[DIAGNOSTIC LOG WARNING]",
+            f"event={event}",
+            f"path={DIAGNOSTIC_LOG_PATH}",
+            f"error={exc}",
+        )
+
+
+def _safe_float_for_diagnostic(value):
+    try:
+        value = float(value)
+        return value if np.isfinite(value) else repr(value)
+    except (TypeError, ValueError):
+        return repr(value)
+
+class HighwaySimulator:
+    """HighwayEnv adapter with continuous ADT traffic and six nearest slots.
+
+    The active policy obtains fixed Lane 1/2/3 slot features and predictive EDM
+    evaluations through the bindings installed below. This class also preserves
+    native vehicle physics, collision termination, and instantaneous lane changes.
     """
 
     def __init__(self, state_dim=STATE_DIM, action_dim=ACTION_DIM,
