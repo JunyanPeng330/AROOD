@@ -1,21 +1,19 @@
-"""
-Q_EDM_ActorCritic.py
+"""AROOD Predictive EDM lane-and-speed Actor-Critic baseline.
 
-New AROOD baseline:
-- Preserves the continuous three-lane ADT efficiency-testing simulator from
-  diagnostics/Q_criticEDM.py.
-- Replaces six raw surrounding-vehicle policy slots with a 6D ego state.
-- Builds a fixed-order EDM representation from instantaneous TTC/GAP plus
-  one 5-second predictive-risk feature for each absolute lane.
-- Supplies the identical [ego state, EDM] representation to Actor and Critic.
-- The predictive EDM uses a 25-step constant-traffic-speed rollout at 5 Hz;
-  selected-lane predicted risk shapes reward but never vetoes or overrides action.
-- The Actor selects an absolute target lane (Lane 1 / Lane 2 / Lane 3) and continuous acceleration.
-- The only action mask enforces physical road boundaries.
-- Native HighwayEnv geometry remains authoritative for collisions.
-
-This is a separate experiment file; Q_criticEDM.py is not modified.
-"""
+- Preserves the existing HighwayEnv simulator settings and continuous ADT traffic.
+- Retains six dynamically refreshed ego-relative nearest slots (front/rear for
+  LEFT, CURRENT and RIGHT).
+- Adds three deterministic, parallel lane evaluators. Each evaluates physical
+  availability, TTC/gaps, predicted short-term risk, candidate target speeds,
+  and multi-step expected return.
+- The RL Actor selects a target lane and continuous target speed; it does not
+  learn KEEP/CHANGE or acceleration/deceleration as independent actions.
+- A deterministic target-speed controller converts the selected speed into
+  longitudinal acceleration. Instantaneous lane changes remain enabled.
+- All lane evaluators share one freshly sampled authoritative ego state and
+  traffic snapshot at each policy decision.
+- The Critic learns from actual simulator outcomes using an eight-step return.
+- EDM predictions are information for RL, not a learned policy or safety override."""
 
 """Q_EDM.py — EDM-conditioned stochastic Actor-Critic experiment.
 
@@ -350,16 +348,16 @@ def _vehicle_overlaps_lane_corridor(road, vehicle, lane_index):
 # ============================================================
 
 # --- Experiment identity and outputs ---
-EXPERIMENT_NAME = "AROOD_EDM_Predictive5s_ActorCritic"
-OUTPUT_DIR = "Q_EDM_AC_Lane123_Predictive5s"
-MODEL_PATH = os.path.join("policy", "Q_EDM_AC_Lane123_Predictive5s.pt")
-reward_path = os.path.join(OUTPUT_DIR, "training_return_predictive5s.png")
-METRICS_CSV_PATH = os.path.join(OUTPUT_DIR, "training_metrics_predictive5s.csv")
-METRICS_JSONL_PATH = os.path.join(OUTPUT_DIR, "training_metrics_predictive5s.jsonl")
-CONFIG_PATH = os.path.join(OUTPUT_DIR, "experiment_config_predictive5s.json")
-EPISODE_TRAJECTORY_PATH = os.path.join(OUTPUT_DIR, "episode_trajectories_predictive5s.jsonl")
-DIAGNOSTIC_LOG_PATH = os.path.join(OUTPUT_DIR, "diagnostics_predictive5s.jsonl")
-NEGATIVE_SPEED_FIRST_TRANSITION_PATH = os.path.join(OUTPUT_DIR, "negative_speed_transition_predictive5s.txt")
+EXPERIMENT_NAME = "AROOD_EDM_ActorCritic"
+OUTPUT_DIR = "AROOD_predictive_EDM_lane_speed"
+MODEL_PATH = os.path.join("policy", "AROOD_predictive_EDM_lane_speed.pt")
+reward_path = os.path.join(OUTPUT_DIR, "training_return2.png")
+METRICS_CSV_PATH = os.path.join(OUTPUT_DIR, "training_metrics2.csv")
+METRICS_JSONL_PATH = os.path.join(OUTPUT_DIR, "training_metrics2.jsonl")
+CONFIG_PATH = os.path.join(OUTPUT_DIR, "experiment_config2.json")
+EPISODE_TRAJECTORY_PATH = os.path.join(OUTPUT_DIR, "episode_trajectories2.jsonl")
+DIAGNOSTIC_LOG_PATH = os.path.join(OUTPUT_DIR, "diagnostics2.jsonl")
+NEGATIVE_SPEED_FIRST_TRANSITION_PATH = os.path.join(OUTPUT_DIR, "negative_speed_transition2.txt")
 TRAJECTORY_RECORDING_ENABLED = os.environ.get("AROOD_RECORD_TRAJECTORIES", "2").strip().lower() not in {"0", "false", "no", "off"}
 TRAJECTORY_RUN_ID = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
@@ -386,9 +384,8 @@ MAX_PHYSICAL_ACCELERATION_MPS2 = 5.0
 INSTANT_LANE_CHANGE_MODE = True
 LANE_CHANGE_PROCESSING_STEPS = 0
 
-# --- Predictive EDM and reward ---
-EDM_COLLISION_WARNING_TTC_S = 3.0       # Warning threshold remains 3 s
-EDM_PREDICTION_HORIZON_S = 5.0          # Forecast extends 2 s beyond the warning threshold
+# --- Reward: acceleration utility + selected-lane predicted risk + actual collision ---
+EDM_COLLISION_WARNING_TTC_S = 3.0
 PREDICTED_COLLISION_PENALTY_MAX = 1.0
 COLLISION_PENALTY_MULTIPLIER = 100.0
 ACCELERATION_REWARD_AT_OR_ABOVE_SPEED_LIMIT = 1.0
@@ -403,9 +400,7 @@ EDM_GAP_INPUT_MAX_M = 1000.0
 EDM_MISSING_VALUE = 1.0                 # Empty/unbounded slots use the maximum normalized value
 EDM_LANE_COUNT = NUM_LANES
 EDM_FEATURES_PER_LANE = 4                # front TTC, front GAP, rear TTC, rear GAP
-EDM_INSTANTANEOUS_FEATURE_DIM = EDM_LANE_COUNT * EDM_FEATURES_PER_LANE
-EDM_PREDICTIVE_FEATURE_DIM = EDM_LANE_COUNT  # one projected-risk score per absolute lane
-EDM_FEATURE_DIM = EDM_INSTANTANEOUS_FEATURE_DIM + EDM_PREDICTIVE_FEATURE_DIM
+EDM_FEATURE_DIM = EDM_LANE_COUNT * EDM_FEATURES_PER_LANE
 EGO_STATE_DIM = 6                        # speed, acceleration, 3-lane one-hot, episode progress
 STATE_DIM = EGO_STATE_DIM
 ACTION_DIM = 2                            # simulator adapter: [normalized acceleration, KEEP/CHANGE]
@@ -517,14 +512,6 @@ SIMULATION_DT_S = 1.0 / SIMULATION_FREQUENCY_HZ
 POLICY_DT_S = 1.0 / POLICY_FREQUENCY_HZ
 SIMULATION_STEPS_PER_POLICY_STEP = SIMULATION_FREQUENCY_HZ // POLICY_FREQUENCY_HZ
 MAX_EPISODE_DURATION_S = MAX_EPISODE_STEPS * POLICY_DT_S
-EDM_PREDICTION_DT_S = POLICY_DT_S
-EDM_PREDICTION_HORIZON_STEPS = int(round(EDM_PREDICTION_HORIZON_S / EDM_PREDICTION_DT_S))
-if EDM_PREDICTION_HORIZON_STEPS < 1 or not math.isclose(
-    EDM_PREDICTION_HORIZON_STEPS * EDM_PREDICTION_DT_S,
-    EDM_PREDICTION_HORIZON_S,
-    rel_tol=0.0, abs_tol=1e-9,
-):
-    raise ValueError("EDM prediction horizon must be an integer number of policy steps.")
 DISCOUNT_TIME_CONSTANT_S = float("inf") if GAMMA == 1.0 else -POLICY_DT_S / math.log(GAMMA)
 MAX_ACCELERATION_PER_POLICY_STEP_MPS = MAX_PHYSICAL_ACCELERATION_MPS2 * POLICY_DT_S
 
@@ -741,15 +728,29 @@ def _safe_float_for_diagnostic(value):
         return repr(value)
 
 
-def lane_action_index_to_target_lane_id(lane_action_index):
-    """Categorical policy choices 0/1/2 directly identify simulator lanes 0/1/2."""
-    return int(np.clip(np.rint(float(lane_action_index)), 0, NUM_LANES - 1))
+def lane_action_index_to_delta(lane_action_index):
+    """Map categorical policy index 0/1/2 to semantic relative lane delta -1/0/+1."""
+    index = int(np.clip(np.rint(float(lane_action_index)), 0, 2))
+    return index - 1
 
 
-def target_lane_id_to_label(target_lane_id):
-    """Return the human-facing fixed lane label for simulator lane ID 0/1/2."""
-    return f"Lane {int(target_lane_id) + 1}"
+def lane_action_delta_to_index(lane_action_delta):
+    """Map semantic relative lane delta -1/0/+1 to categorical policy index 0/1/2."""
+    delta = int(np.clip(np.rint(float(lane_action_delta)), -1, 1))
+    return delta + 1
 
+
+def relative_lane_delta_to_absolute_lane(current_lane_id, lane_action_delta):
+    """Convert LEFT/KEEP/RIGHT intent to absolute Highway lane ID.
+
+    This highway-v0 road graph numbers lanes in the opposite direction to the
+    semantic convention: absolute lane IDs increase toward the left. Therefore
+    LEFT (-1) maps to current_lane_id + 1, KEEP (0) to current_lane_id, and
+    RIGHT (+1) to current_lane_id - 1. Absolute IDs remain geometry identifiers.
+    """
+    current_lane_id = int(current_lane_id)
+    delta = int(np.clip(np.rint(float(lane_action_delta)), -1, 1))
+    return current_lane_id - delta
 
 
 def to_tensor(x):
@@ -774,10 +775,15 @@ def to_tensor(x):
 # The only action mask is physical road-boundary validity.
 # ============================================================
 
-def build_actor_lane_mask(current_lane_id=None):
-    """All three fixed target lanes are valid strategic choices on this road."""
-    return np.ones(NUM_LANES, dtype=np.bool_)
-
+def build_actor_lane_mask(current_lane_id):
+    """Mask only lane changes that would leave the physical three-lane road."""
+    current_lane_id = int(current_lane_id)
+    # Categorical indices 0/1/2 mean LEFT/KEEP/RIGHT = lane delta -1/0/+1.
+    return np.asarray([
+        0 <= relative_lane_delta_to_absolute_lane(current_lane_id, -1) < NUM_LANES,
+        True,
+        0 <= relative_lane_delta_to_absolute_lane(current_lane_id, +1) < NUM_LANES,
+    ], dtype=np.bool_)
 
 
 def combine_ego_and_edm(ego_state, edm_features):
@@ -877,15 +883,14 @@ class EDMActorCritic(nn.Module):
             lane_dist.log_prob(lane_index)
             + self.squashed_log_probability(accel_dist, pre_tanh)
         )
-        target_lane_id = int(lane_index[0].detach().cpu().item())
+        lane_action_delta = int(lane_index[0].detach().cpu().item()) - 1
         action = np.asarray(
-            [float(acceleration[0].detach().cpu().item()), target_lane_id],
+            [float(acceleration[0].detach().cpu().item()), lane_action_delta],
             dtype=np.float32,
         )
         aux = {
-            "lane_action_index": target_lane_id,
-            "target_lane_id": target_lane_id,
-            "target_lane_label": target_lane_id_to_label(target_lane_id),
+            "lane_action_index": int(lane_index[0].detach().cpu().item()),
+            "lane_action_delta": lane_action_delta,
             "pre_tanh_acceleration": float(pre_tanh[0].detach().cpu().item()),
             "log_probability": float(log_prob[0].detach().cpu().item()),
             "valid_lane_action_mask": valid_mask.tolist(),
@@ -913,10 +918,11 @@ class EDMActorCritic(nn.Module):
 
 
 class HighwaySimulator:
-    """Highway-env wrapper with ADT traffic and fixed absolute-lane EDM slots.
+    """Highway-env wrapper with ADT traffic and six ego observation slots.
 
-    The Actor and Critic share ego kinematics, absolute ego-lane identity,
-    and instantaneous TTC/GAP features for fixed Lane 1/2/3.
+    The Actor observation contains vehicle kinematics and ego-relative context.
+    Instantaneous TTC/GAP features for current, left and right lane roles are
+    exposed separately through get_critic_edm_features() for the Critic only.
     """
 
     def __init__(self, state_dim=STATE_DIM, action_dim=ACTION_DIM,
@@ -1284,7 +1290,7 @@ class HighwaySimulator:
                     current = nearest[key]
                     is_closer = (
                         current is None
-                        or abs(center_gap) < abs(current["center_gap"])
+                        or physical_gap < current["physical_gap"]
                     )
                     if is_closer:
                         traffic_uid = getattr(
@@ -1360,14 +1366,16 @@ class HighwaySimulator:
         return lane_ttc
 
     def get_critic_edm_features(self):
-        """Normalized instantaneous TTC/GAP in fixed absolute Lane 1/2/3 order.
+        """Normalized instantaneous TTC/GAP for current, left and right lanes.
 
-        Each lane contributes front TTC/GAP followed by rear TTC/GAP.
-        Infinite TTC/GAP maps to the configured maximum.
+        Order per role: front TTC-to-5m-clearance, front physical bumper GAP,
+        rear TTC-to-5m-clearance, rear physical bumper GAP. Infinite TTC/GAP
+        maps to the configured maximum; no risk score or future rollout exists.
         """
         metrics = self._min_ttc_by_lane()
+        ego_lane = int(self.env.unwrapped.vehicle.lane_index[2])
         features = []
-        for lane_id in range(NUM_LANES):
+        for lane_id in (ego_lane, ego_lane + 1, ego_lane - 1):
             values = metrics.get(lane_id, {})
             for ttc_key, gap_key in (
                 ("front_ttc_buffer", "front_gap"),
@@ -1415,12 +1423,6 @@ class HighwaySimulator:
                 "rear_ttc_to_margin_s": _max_capped(values.get("rear_ttc_buffer"), EDM_TTC_INPUT_MAX_S),
                 "front_bumper_gap_m": _max_capped(values.get("front_gap"), EDM_GAP_INPUT_MAX_M),
                 "rear_bumper_gap_m": _max_capped(values.get("rear_gap"), EDM_GAP_INPUT_MAX_M),
-                "front_speed_mps": (
-                    float(values["front_speed"]) if values.get("front_speed") is not None else None
-                ),
-                "rear_speed_mps": (
-                    float(values["rear_speed"]) if values.get("rear_speed") is not None else None
-                ),
                 "front_gap_after_margin_m": _max_capped(
                     values.get("front_ttc_effective_gap"), EDM_GAP_INPUT_MAX_M
                 ),
@@ -1559,20 +1561,10 @@ class HighwaySimulator:
             raise ValueError(f"Expected hybrid action [acceleration, lane_action], got {action.shape}")
         incoming_action = action.copy()
 
-        # Pre-action traffic context: instantaneous measurements plus a
-        # selected-action-conditioned 5-second forecast. Neither can veto action.
+        # Pre-action traffic context: descriptive only, never an action veto.
         edm_pre_action_metrics = self._min_ttc_by_lane()
         edm_pre_action = self._edm_interpretation_by_lane(edm_pre_action_metrics)
         lane_before_action = int(self.env.unwrapped.vehicle.lane_index[2])
-        ego_pre_action = self.env.unwrapped.vehicle
-        requested_acceleration_mps2 = (
-            float(np.clip(action[0], -1.0, 1.0)) * MAX_PHYSICAL_ACCELERATION_MPS2
-        )
-        edm_pre_action_predictive = _predictive_edm_risk_by_lane(
-            edm_pre_action_metrics,
-            float(ego_pre_action.speed),
-            requested_acceleration_mps2,
-        )
 
         # Pass the sampled policy action through unchanged.
         action = incoming_action.copy()
@@ -1585,9 +1577,8 @@ class HighwaySimulator:
         source_lane_id = int(ego.lane_index[2])
         acceleration = float(np.clip(action[0], -1.0, 1.0))
         lane_action_id = int(np.clip(np.rint(action[1]), 0, 1))
-        lane_execution = ("KEEP", "CHANGE")[lane_action_id]
+        lane_name = ("KEEP", "CHANGE")[lane_action_id]
         requested_target_lane_id = int(safety_info.get("executed_target_lane_id", safety_info.get("requested_target_lane_id", source_lane_id)))
-        lane_name = target_lane_id_to_label(requested_target_lane_id)
 
         lane_changed = False
         lane_rejection_reason = safety_info.get("lane_change_rejection_reason", "none")
@@ -1819,13 +1810,9 @@ class HighwaySimulator:
             "truncated": bool(truncated),
             "env_reward": float(env_reward),
             "lane_action_id": lane_action_id,
-            "lane_action_index": int(requested_target_lane_id),
-            "lane_execution_action_id": lane_action_id,
+            "lane_action_index": lane_action_id,
             "lane_action_delta": (int(requested_target_lane_id - source_lane_id) if lane_changed else 0),
             "lane_action_name": lane_name,
-            "lane_execution": lane_execution,
-            "selected_target_lane_id": int(requested_target_lane_id),
-            "selected_target_lane_label": target_lane_id_to_label(requested_target_lane_id),
             "current_lane_id": source_lane_id,
             "requested_target_lane_id": requested_target_lane_id,
             "accepted_target_lane_id": int(ego_after.lane_index[2]),
@@ -1854,14 +1841,9 @@ class HighwaySimulator:
             "longitudinal_motion_mode": "normal_acceleration_dynamics",
             "observed_acceleration": (speed_after - speed_before) / policy_dt,
             "edm_pre_action_by_lane": edm_pre_action,
-            "edm_pre_action_predictive_by_lane": edm_pre_action_predictive,
-            "edm_prediction_horizon_s": float(EDM_PREDICTION_HORIZON_S),
-            "edm_prediction_horizon_steps": int(EDM_PREDICTION_HORIZON_STEPS),
-            "edm_prediction_dt_s": float(EDM_PREDICTION_DT_S),
             "edm_pre_env_step_by_lane": edm_pre_env_step,
             "edm_post_step_by_lane": edm_post_step,
-            "edm_role": "instantaneous_ttc_gap_plus_5s_predictive_lane_risk_features_shared_by_actor_and_critic",
-            "edm_prediction_vehicle_model": "surrounding_vehicles_constant_speed_ego_action_conditioned_acceleration",
+            "edm_role": "instantaneous_ttc_and_bumper_gap_features_shared_by_actor_and_critic",
             "edm_action_intervention": False,
             "lane_before_action": int(lane_before_action),
             "vehicles_pre_env_step": vehicles_pre_env_step,
@@ -2665,103 +2647,21 @@ def _encode_ego_state(self, obs=None):
     return state
 
 
-def _predictive_edm_risk_by_lane(lane_metrics, ego_speed_mps, ego_acceleration_mps2=0.0):
-    """Forecast front/rear clearance for every absolute lane over five seconds.
+def _get_edm_features_ego_relative_lane_order(self):
+    """Return 12 features in ego-relative order: LEFT, CURRENT, RIGHT.
 
-    Surrounding vehicles keep their measured speeds. Ego speed follows the
-    supplied constant acceleration, bounded by the physical speed and
-    acceleration limits. At each forecast step, risk rises as predicted
-    time-to-the-5m-clearance boundary enters the 3s warning window.
-    """
-    dt = float(EDM_PREDICTION_DT_S)
-    steps = int(EDM_PREDICTION_HORIZON_STEPS)
-    initial_speed = float(np.clip(ego_speed_mps, 0.0, SPEED_LIMIT_MPS))
-    acceleration = float(np.clip(
-        ego_acceleration_mps2,
-        -MAX_PHYSICAL_ACCELERATION_MPS2,
-        MAX_PHYSICAL_ACCELERATION_MPS2,
-    ))
-    predictions = {}
-
-    for lane_id in range(NUM_LANES):
-        lane = lane_metrics.get(lane_id, {})
-        lane_risk = 0.0
-        minimum_clearance = float("inf")
-        first_warning_time_s = None
-
-        for side in ("front", "rear"):
-            vehicle_id = lane.get(f"{side}_vehicle_id")
-            if vehicle_id is None:
-                continue
-            try:
-                initial_gap = float(lane.get(f"{side}_gap", float("inf")))
-                other_speed = float(lane.get(f"{side}_speed", initial_speed))
-            except (TypeError, ValueError):
-                continue
-            if not (np.isfinite(initial_gap) and np.isfinite(other_speed)):
-                continue
-
-            ego_distance = 0.0
-            previous_ego_speed = initial_speed
-            for step in range(1, steps + 1):
-                elapsed = step * dt
-                predicted_ego_speed = float(np.clip(
-                    initial_speed + acceleration * elapsed, 0.0, SPEED_LIMIT_MPS
-                ))
-                ego_distance += 0.5 * (
-                    previous_ego_speed + predicted_ego_speed
-                ) * dt
-                other_distance = max(0.0, other_speed) * elapsed
-
-                if side == "front":
-                    predicted_gap = initial_gap + other_distance - ego_distance
-                    closing_speed = predicted_ego_speed - other_speed
-                else:
-                    predicted_gap = initial_gap + ego_distance - other_distance
-                    closing_speed = other_speed - predicted_ego_speed
-
-                clearance = predicted_gap - TTC_CLEARANCE_MARGIN_M
-                minimum_clearance = min(minimum_clearance, clearance)
-                if clearance <= 0.0:
-                    step_risk = 1.0
-                elif closing_speed > 1e-6:
-                    remaining_ttc = clearance / closing_speed
-                    step_risk = float(np.clip(
-                        (EDM_COLLISION_WARNING_TTC_S - remaining_ttc)
-                        / max(EDM_COLLISION_WARNING_TTC_S, 1e-8),
-                        0.0, 1.0,
-                    ))
-                else:
-                    step_risk = 0.0
-
-                if step_risk > 0.0 and first_warning_time_s is None:
-                    first_warning_time_s = float(elapsed)
-                lane_risk = max(lane_risk, step_risk)
-                previous_ego_speed = predicted_ego_speed
-
-        predictions[lane_id] = {
-            "predicted_collision_risk": float(np.clip(lane_risk, 0.0, 1.0)),
-            "minimum_predicted_clearance_m": (
-                float(minimum_clearance) if np.isfinite(minimum_clearance) else None
-            ),
-            "first_warning_time_s": first_warning_time_s,
-            "horizon_s": float(EDM_PREDICTION_HORIZON_S),
-            "horizon_steps": int(EDM_PREDICTION_HORIZON_STEPS),
-        }
-    return predictions
-
-
-def _get_edm_features_fixed_lane_order(self):
-    """Return instantaneous TTC/GAP plus predictive risk in absolute lane order.
-
-    The first 12 features preserve the original front/rear TTC/GAP layout.
-    The final three features are 5-second predictive-risk scores for Lanes 1-3.
+    Each lane contributes FRONT TTC/GAP then REAR TTC/GAP. Resolve absolute
+    lane IDs from the ego's current lane on every call.
     """
     lane_metrics = self._min_ttc_by_lane()
-    ego_speed = float(self.env.unwrapped.vehicle.speed)
-    predictive = _predictive_edm_risk_by_lane(lane_metrics, ego_speed, 0.0)
+    ego_lane_id = int(self.env.unwrapped.vehicle.lane_index[2])
+    relative_lane_order = (
+        ("left", ego_lane_id + 1),
+        ("current", ego_lane_id),
+        ("right", ego_lane_id - 1),
+    )
     features = []
-    for lane_id in range(NUM_LANES):
+    for _role, lane_id in relative_lane_order:
         lane = lane_metrics.get(lane_id, {})
         for side in ("front", "rear"):
             gap_key = f"{side}_gap"
@@ -2784,10 +2684,6 @@ def _get_edm_features_fixed_lane_order(self):
             else:
                 normalized_gap = float(np.clip(raw_gap / EDM_GAP_INPUT_MAX_M, -1.0, 1.0))
             features.extend([normalized_ttc, normalized_gap])
-    features.extend(
-        float(predictive[lane_id]["predicted_collision_risk"])
-        for lane_id in range(NUM_LANES)
-    )
     result = np.asarray(features, dtype=np.float32)
     if result.shape != (EDM_FEATURE_DIM,) or not np.all(np.isfinite(result)):
         raise RuntimeError(f"Invalid EDM feature vector: {result}")
@@ -2795,12 +2691,15 @@ def _get_edm_features_fixed_lane_order(self):
 
 
 def _get_edm_slot_assignments(self):
-    """Diagnostic identities and signed positions for six fixed-lane slots."""
+    """Diagnostic identities and signed positions for the six live slots."""
     metrics = self._min_ttc_by_lane()
     ego_lane_id = int(self.env.unwrapped.vehicle.lane_index[2])
     assignments = {}
-    for lane_id in range(NUM_LANES):
-        role = target_lane_id_to_label(lane_id).replace(" ", "_").lower()
+    for role, lane_id in (
+        ("left", ego_lane_id + 1),
+        ("current", ego_lane_id),
+        ("right", ego_lane_id - 1),
+    ):
         lane = metrics.get(lane_id, {})
         assignments[role] = {}
         for side in ("front", "rear"):
@@ -2823,10 +2722,10 @@ def _get_edm_slot_assignments(self):
     return assignments
 
 
-# Actor and Critic receive identical EDM features in fixed absolute Lane 1/2/3 order.
+# Actor and Critic receive identical, freshly selected ego-relative EDM slots.
 HighwaySimulator._encode_state = _encode_ego_state
-HighwaySimulator.get_critic_edm_features = _get_edm_features_fixed_lane_order
-HighwaySimulator.get_edm_features = _get_edm_features_fixed_lane_order
+HighwaySimulator.get_critic_edm_features = _get_edm_features_ego_relative_lane_order
+HighwaySimulator.get_edm_features = _get_edm_features_ego_relative_lane_order
 HighwaySimulator.get_edm_slot_assignments = _get_edm_slot_assignments
 
 # Preserve the original ADT traffic manager and its boundary-only replenishment.
@@ -2858,40 +2757,61 @@ def create_highway_simulator(render_mode=None):
 # 4. Reward and one-step Actor-Critic update
 # ============================================================
 
-def _predicted_collision_risk_for_lane(predictive_snapshot_by_lane, lane_id):
-    """Return the action-conditioned 5-second predictive risk for one lane."""
+def _predicted_collision_ttc_for_lane(edm_snapshot_by_lane, lane_id):
+    """Return the minimum physical front/rear TTC in the selected lane.
+
+    The snapshot is captured before the action is executed. Infinite or
+    unavailable TTC means no longitudinal collision is predicted under the
+    current constant-relative-speed estimate.
+    """
     try:
-        lane_values = predictive_snapshot_by_lane.get(int(lane_id), {})
-        risk = float(lane_values.get("predicted_collision_risk", 0.0))
+        lane_values = edm_snapshot_by_lane.get(int(lane_id), {})
     except (AttributeError, TypeError, ValueError):
-        risk = 0.0
-    return float(np.clip(risk, 0.0, 1.0))
+        lane_values = {}
+    candidates = []
+    for side in ("front", "rear"):
+        try:
+            ttc = float(lane_values.get(f"{side}_ttc_s", float("inf")))
+        except (TypeError, ValueError):
+            ttc = float("inf")
+        if np.isfinite(ttc):
+            candidates.append(max(0.0, ttc))
+    return min(candidates) if candidates else float("inf")
 
 
 def calculate_environment_reward(collision, speed_after_mps, speed_change_mps,
-                                 predicted_collision_risk=0.0):
+                                 predicted_collision_ttc_s=float("inf")):
     max_delta_v = max(MAX_ACCELERATION_PER_POLICY_STEP_MPS, 1e-8)
     clipped_delta_v = float(np.clip(speed_change_mps, -max_delta_v, max_delta_v))
     if float(speed_after_mps) >= SPEED_LIMIT_MPS:
         acceleration_reward = ACCELERATION_REWARD_AT_OR_ABOVE_SPEED_LIMIT
     else:
         acceleration_reward = float((abs(clipped_delta_v) + clipped_delta_v) / (2.0 * max_delta_v))
-    # The selected lane's forecast risk is a continuous learning signal,
-    # separate from the terminal penalty for an actual native-geometry collision.
+    # A smooth, action-conditioned anticipatory penalty begins at the
+    # practical 3-second physical-TTC warning boundary and reaches its
+    # configured maximum at TTC <= 0. This is a learning signal only.
     try:
-        risk_score = float(np.clip(predicted_collision_risk, 0.0, 1.0))
+        risk_ttc = float(predicted_collision_ttc_s)
     except (TypeError, ValueError):
-        risk_score = 0.0
-    predicted_collision_risk_penalty = (
-        PREDICTED_COLLISION_PENALTY_MAX * risk_score
-    )
+        risk_ttc = float("inf")
+    if np.isfinite(risk_ttc) and risk_ttc <= EDM_COLLISION_WARNING_TTC_S:
+        #risk_fraction = 1.0 - float(np.clip(max(0.0, risk_ttc) / max(EDM_COLLISION_WARNING_TTC_S, 1e-8), 0.0, 1.0))
+        #predicted_collision_risk_penalty = PREDICTED_COLLISION_PENALTY_MAX * risk_fraction
+        predicted_collision_risk_penalty = COLLISION_PENALTY_MULTIPLIER
+    else:
+        predicted_collision_risk_penalty = 0.0
+
     collision_penalty = COLLISION_PENALTY_MULTIPLIER if collision else 0.0
 
     reward = float(acceleration_reward - predicted_collision_risk_penalty - collision_penalty)
     return reward, {
         "acceleration_reward": float(acceleration_reward),
-        "predicted_collision_risk_score": risk_score,
-        "predicted_collision_warning": bool(risk_score > 0.0),
+        "predicted_collision_risk_ttc_s": (
+            float(risk_ttc) if np.isfinite(risk_ttc) else float("inf")
+        ),
+        "predicted_collision_warning": bool(
+            np.isfinite(risk_ttc) and risk_ttc <= EDM_COLLISION_WARNING_TTC_S
+        ),
         "predicted_collision_risk_penalty": float(predicted_collision_risk_penalty),
         "collision_penalty": float(collision_penalty),
         "speed_reward": 0.0,
@@ -2952,26 +2872,19 @@ def train(simulator, policy):
         if key.isupper() and isinstance(value, (str, int, float, bool, type(None), list, tuple, dict))
     }
     config_record.update({
-        "architecture": "EDM_conditioned_actor_critic_absolute_lane_selection_v2",
-        "actor_input": "ego_state_plus_12D_instantaneous_TTC_GAP_plus_3D_five_second_predictive_lane_risk",
-        "critic_input": "ego_state_plus_12D_instantaneous_TTC_GAP_plus_3D_five_second_predictive_lane_risk",
-        "edm_slot_update": "reselect_nearest_front_and_rear_within_each_fixed_absolute_lane_each_decision",
+        "architecture": "EDM_conditioned_shared_encoder_actor_critic",
+        "actor_input": "ego_state_plus_ego_relative_LEFT_CURRENT_RIGHT_12D_EDM",
+        "critic_input": "ego_state_plus_ego_relative_LEFT_CURRENT_RIGHT_12D_EDM",
+        "edm_slot_update": "reselect_nearest_front_and_rear_by_current_ego_relative_longitudinal_position_each_decision",
         "edm_slot_identity_persistence": False,
-        "lane_identity_convention": "fixed_absolute_Lane_1_Lane_2_Lane_3",
-        "lane_policy_action": "categorical_absolute_target_lane_id_0_1_2",
-        "lane_action_semantics": "KEEP_or_CHANGE_is_derived_from_target_lane_vs_current_lane",
         "actor_receives_edm": True,
         "critic_receives_edm": True,
-        "edm_reward_shaping": "selected_lane_action_conditioned_five_second_predictive_risk_penalty",
+        "edm_reward_shaping": "selected_lane_physical_TTC_linear_penalty",
         "edm_collision_warning_ttc_s": EDM_COLLISION_WARNING_TTC_S,
-        "edm_prediction_horizon_s": EDM_PREDICTION_HORIZON_S,
-        "edm_prediction_horizon_steps": EDM_PREDICTION_HORIZON_STEPS,
-        "edm_prediction_dt_s": EDM_PREDICTION_DT_S,
-        "edm_prediction_vehicle_model": "constant_surrounding_vehicle_speed_and_action_conditioned_ego_acceleration",
         "predicted_collision_penalty_max": PREDICTED_COLLISION_PENALTY_MAX,
         "edm_action_intervention": False,
-        "edm_prediction_horizon": True,
-        "lane_action_mask": "all_three_existing_absolute_target_lanes_valid",
+        "edm_prediction_horizon": False,
+        "lane_action_mask": "physical_road_boundaries_only",
         "collision_detection": "native_HighwayEnv_vehicle_body_geometry",
         "traffic_environment_source": "Q_criticEDM.py diagnostics branch, preserved ADT simulator",
     })
@@ -3013,19 +2926,20 @@ def train(simulator, policy):
                 state, edm, current_lane, deterministic=False
             )
             acceleration = float(sampled_action[0])
-            target_lane_id = int(action_aux["target_lane_id"])
+            lane_delta = int(sampled_action[1])
+            target_lane = relative_lane_delta_to_absolute_lane(current_lane, lane_delta)
 
-            # The Actor selects an absolute target lane. The simulator adapter
-            # retains its binary [acceleration, KEEP/CHANGE] execution interface.
+            # The simulator adapter retains its original [acceleration, KEEP/CHANGE]
+            # interface. The Actor itself selects the actual relative lane direction.
             simulator_action = np.asarray(
-                [acceleration, 1.0 if target_lane_id != current_lane else 0.0], dtype=np.float32
+                [acceleration, 1.0 if lane_delta != 0 else 0.0], dtype=np.float32
             )
             next_state, _, done, info = simulator.step(
                 simulator_action,
                 sampled_action=sampled_action,
                 safety_info={
-                    "requested_target_lane_id": int(target_lane_id),
-                    "executed_target_lane_id": int(target_lane_id),
+                    "requested_target_lane_id": int(target_lane),
+                    "executed_target_lane_id": int(target_lane),
                     "lane_change_blocked": False,
                     "lane_request_trace_id": None,
                 },
@@ -3035,13 +2949,14 @@ def train(simulator, policy):
             speed_after = float(next_ego.speed)
             collision = bool(info.get("collision", False))
             speed_change = speed_after - speed_before
-            # Use the action-conditioned 5-second forecast for the absolute
-            # target lane selected by the Actor. Actual collision remains separate.
-            predicted_collision_risk = _predicted_collision_risk_for_lane(
-                info.get("edm_pre_action_predictive_by_lane", {}), target_lane_id
+            # Use the pre-action TTC snapshot in the lane selected by this
+            # action (KEEP=current lane; CHANGE=the instantaneous destination).
+            # The actual collision penalty remains a separate terminal signal.
+            predicted_collision_ttc = _predicted_collision_ttc_for_lane(
+                info.get("edm_pre_action_by_lane", {}), target_lane
             )
             reward, reward_components = calculate_environment_reward(
-                collision, speed_after, speed_change, predicted_collision_risk
+                collision, speed_after, speed_change, predicted_collision_ttc
             )
             next_edm = simulator.get_edm_features()
             next_edm_slots = simulator.get_edm_slot_assignments()
@@ -3085,9 +3000,8 @@ def train(simulator, policy):
                     "vehicles_after": snapshot_simulator_vehicles(simulator),
                     "sampled_action": sampled_action.tolist(),
                     "lane_action_index": action_aux["lane_action_index"],
-                    "target_lane_id": target_lane_id,
-                    "target_lane": target_lane_id + 1,
-                    "target_lane_label": target_lane_id_to_label(target_lane_id),
+                    "lane_action_delta": lane_delta,
+                    "target_lane": target_lane,
                     "reward": reward,
                     "reward_components": reward_components,
                     "collision": collision,
@@ -3187,14 +3101,10 @@ def main():
         f"(front), rear max={TRAFFIC_REAR_MAX_SPEED_MPS:.1f}m/s."
     )
     print(
-        f"EDM: {EDM_INSTANTANEOUS_FEATURE_DIM} instantaneous TTC/GAP features + "
-        f"{EDM_PREDICTIVE_FEATURE_DIM} predictive lane-risk features. "
-        f"Prediction={EDM_PREDICTION_HORIZON_S:.1f}s/"
-        f"{EDM_PREDICTION_HORIZON_STEPS} steps at {1.0 / EDM_PREDICTION_DT_S:.1f}Hz; "
-        f"TTC warning={EDM_COLLISION_WARNING_TTC_S:.1f}s; "
-        f"clearance margin={TTC_CLEARANCE_MARGIN_M:.1f}m; "
-        f"max predictive-risk penalty={PREDICTED_COLLISION_PENALTY_MAX:.2f}. "
-        "No action veto or override."
+        f"EDM: 3 lanes x [front TTC-to-{TTC_CLEARANCE_MARGIN_M:.1f}m, front physical GAP, "
+        "rear TTC-to-margin, rear physical GAP]. Selected-lane physical TTC "
+        f"warning={EDM_COLLISION_WARNING_TTC_S:.1f}s; max predicted-risk penalty="
+        f"{PREDICTED_COLLISION_PENALTY_MAX:.2f}. No action veto or override."
     )
     print("Lane-action masking: physical road boundaries only.")
     print("Collision: native simulator geometry; actual collision terminates the episode.")
@@ -3205,6 +3115,730 @@ def main():
         f"combined={EGO_STATE_DIM + EDM_FEATURE_DIM}."
     )
     train(simulator, policy)
+
+
+
+
+# ============================================================
+# AROOD NEW BASELINE: deterministic predictive EDM + lane/speed RL
+# This block intentionally overrides the earlier experimental Actor-Critic
+# and training loop while preserving the existing HighwayEnv/ADT simulator.
+# ============================================================
+
+# High-level action: absolute target lane (expressed as LEFT/CURRENT/RIGHT
+# relative roles) plus continuous target speed. Physical operations are
+# generated by the deterministic controller below.
+EDM_PREDICTION_HORIZON_STEPS = 8
+EDM_TARGET_SPEED_CANDIDATES_MPS = (20.0, 25.0, 30.0, 35.0, 40.0)
+EDM_FUTURE_RISK_WEIGHT = 2.0
+EDM_REWARD_DISCOUNT = GAMMA
+TARGET_SPEED_CONTROLLER_KP = 1.25
+N_STEP_RETURN_HORIZON = 8
+SLOT_FEATURES_PER_SLOT = 4
+SIX_SLOT_FEATURE_DIM = 6 * SLOT_FEATURES_PER_SLOT
+EDM_LANE_FEATURES = 15
+PREDICTIVE_EDM_FEATURE_DIM = NUM_LANES * EDM_LANE_FEATURES
+POLICY_INPUT_DIM = EGO_STATE_DIM + SIX_SLOT_FEATURE_DIM + PREDICTIVE_EDM_FEATURE_DIM
+TARGET_SPEED_LOG_STD_INIT = -0.7
+
+
+def _arood_safe_norm(value, maximum, signed=False):
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        x = float("inf")
+    if not np.isfinite(x):
+        return 1.0 if not signed else 0.0
+    if signed:
+        return float(np.clip(x / max(float(maximum), 1e-6), -1.0, 1.0))
+    return float(np.clip(max(0.0, x) / max(float(maximum), 1e-6), 0.0, 1.0))
+
+
+def _arood_candidate_rollout(ego_speed, lane_values, target_speed):
+    """Deterministic constant-traffic, bounded-acceleration short rollout."""
+    dt = float(POLICY_DT_S)
+    horizon = int(EDM_PREDICTION_HORIZON_STEPS)
+    v0 = max(0.0, float(ego_speed))
+    target = float(np.clip(target_speed, 0.0, SPEED_LIMIT_MPS))
+    front_gap = float(lane_values.get("front_gap", float("inf")))
+    rear_gap = float(lane_values.get("rear_gap", float("inf")))
+    front_speed = lane_values.get("front_speed")
+    rear_speed = lane_values.get("rear_speed")
+    front_speed = None if front_speed is None else max(0.0, float(front_speed))
+    rear_speed = None if rear_speed is None else max(0.0, float(rear_speed))
+    previous_speed = v0
+    front_distance = 0.0
+    rear_distance = 0.0
+    discounted_return = 0.0
+    max_risk = 0.0
+    minimum_gap = float("inf")
+
+    for k in range(1, horizon + 1):
+        elapsed = k * dt
+        desired_delta = target - v0
+        speed = float(np.clip(
+            v0 + np.sign(desired_delta) * min(
+                abs(desired_delta), MAX_PHYSICAL_ACCELERATION_MPS2 * elapsed
+            ),
+            0.0, SPEED_LIMIT_MPS
+        ))
+        average_speed = 0.5 * (previous_speed + speed)
+        ego_step_distance = average_speed * dt
+        front_distance += ego_step_distance
+        rear_distance += ego_step_distance
+        previous_speed = speed
+
+        fg = (
+            front_gap + float(front_speed) * elapsed - front_distance
+            if front_speed is not None and np.isfinite(front_gap)
+            else float("inf")
+        )
+        rg = (
+            rear_gap + rear_distance - float(rear_speed) * elapsed
+            if rear_speed is not None and np.isfinite(rear_gap)
+            else float("inf")
+        )
+        minimum_gap = min(minimum_gap, fg, rg)
+
+        risk_values = []
+        for gap, other_speed, is_front in (
+            (fg, front_speed, True), (rg, rear_speed, False)
+        ):
+            if other_speed is None or not np.isfinite(gap):
+                risk_values.append(0.0)
+                continue
+            closing = average_speed - other_speed if is_front else other_speed - average_speed
+            if gap <= 0.0:
+                risk_values.append(1.0)
+            elif gap < TTC_CLEARANCE_MARGIN_M:
+                risk_values.append(float(np.clip(
+                    (TTC_CLEARANCE_MARGIN_M - gap) / max(TTC_CLEARANCE_MARGIN_M, 1e-6),
+                    0.0, 1.0
+                )))
+            elif closing > 1e-6:
+                ttc = (gap - TTC_CLEARANCE_MARGIN_M) / closing
+                risk_values.append(float(np.clip(
+                    (EDM_COLLISION_WARNING_TTC_S - ttc)
+                    / max(EDM_COLLISION_WARNING_TTC_S, 1e-6), 0.0, 1.0
+                )))
+            else:
+                risk_values.append(0.0)
+        risk = max(risk_values, default=0.0)
+        max_risk = max(max_risk, risk)
+        speed_utility = float(np.clip(speed / max(SPEED_LIMIT_MPS, 1e-6), 0.0, 1.0))
+        step_utility = speed_utility - EDM_FUTURE_RISK_WEIGHT * risk
+        discounted_return += (EDM_REWARD_DISCOUNT ** (k - 1)) * step_utility
+
+    return {
+        "expected_return": float(discounted_return),
+        "maximum_predicted_risk": float(max_risk),
+        "minimum_predicted_gap_m": float(minimum_gap),
+        "predicted_terminal_speed_mps": float(previous_speed),
+    }
+
+
+def _arood_evaluate_predictive_edm(self, lane_metrics=None):
+    """Evaluate LEFT/CURRENT/RIGHT from one synchronized ego/traffic snapshot."""
+    ego = self.env.unwrapped.vehicle
+    road = self.env.unwrapped.road
+    ego_lane = int(ego.lane_index[2])
+    ego_speed = max(0.0, float(ego.speed))
+    ego_position = np.asarray(ego.position, dtype=float).copy()
+    ego_s = float(self._road_longitudinal_position(ego))
+    # One authoritative measurement snapshot is shared by all three evaluators.
+    metrics = self._min_ttc_by_lane() if lane_metrics is None else lane_metrics
+    lane_order = (
+        ("left", ego_lane + 1),
+        ("current", ego_lane),
+        ("right", ego_lane - 1),
+    )
+    lane_results = []
+    flattened = []
+
+    for role, lane_id in lane_order:
+        in_road = lane_id in range(NUM_LANES)
+        values = metrics.get(lane_id, {}) if in_road else {}
+        front_gap = float(values.get("front_gap", float("inf")))
+        rear_gap = float(values.get("rear_gap", float("inf")))
+        # Physical feasibility only: road boundary and present body/longitudinal
+        # overlap. The 5 m reserve and TTC remain predictive information, not
+        # an additional safety veto.
+        physically_clear = bool(
+            in_road
+            and not bool(values.get("front_body_overlap", False))
+            and not bool(values.get("rear_body_overlap", False))
+            and (not np.isfinite(front_gap) or front_gap > 0.0)
+            and (not np.isfinite(rear_gap) or rear_gap > 0.0)
+        )
+        if role == "current":
+            physically_clear = True
+
+        candidates = []
+        for candidate_speed in EDM_TARGET_SPEED_CANDIDATES_MPS:
+            rollout = _arood_candidate_rollout(
+                ego_speed, values, float(candidate_speed)
+            ) if in_road else {
+                "expected_return": -1e6,
+                "maximum_predicted_risk": 1.0,
+                "minimum_predicted_gap_m": 0.0,
+                "predicted_terminal_speed_mps": float(candidate_speed),
+            }
+            candidates.append({
+                "target_speed_mps": float(candidate_speed),
+                **rollout,
+            })
+
+        best = max(candidates, key=lambda item: item["expected_return"])
+        front_ttc = float(values.get("front_ttc_buffer", float("inf")))
+        rear_ttc = float(values.get("rear_ttc_buffer", float("inf")))
+        lane_features = [
+            float(physically_clear),
+            _arood_safe_norm(front_ttc, EDM_TTC_INPUT_MAX_S),
+            _arood_safe_norm(front_gap, EDM_GAP_INPUT_MAX_M),
+            _arood_safe_norm(rear_ttc, EDM_TTC_INPUT_MAX_S),
+            _arood_safe_norm(rear_gap, EDM_GAP_INPUT_MAX_M),
+            _arood_safe_norm(best["minimum_predicted_gap_m"], EDM_GAP_INPUT_MAX_M),
+            float(np.clip(best["maximum_predicted_risk"], 0.0, 1.0)),
+            _arood_safe_norm(best["target_speed_mps"], SPEED_LIMIT_MPS),
+            float(np.tanh(best["expected_return"] / max(1, EDM_PREDICTION_HORIZON_STEPS))),
+            _arood_safe_norm(
+                max(0.0, best["target_speed_mps"] - ego_speed),
+                SPEED_LIMIT_MPS
+            ),
+        ]
+        lane_features.extend([
+            float(np.tanh(item["expected_return"] / max(1, EDM_PREDICTION_HORIZON_STEPS)))
+            for item in candidates
+        ])
+        if len(lane_features) != EDM_LANE_FEATURES:
+            raise RuntimeError(f"EDM lane feature count mismatch: {len(lane_features)}")
+        flattened.extend(lane_features)
+        lane_results.append({
+            "role": role,
+            "absolute_lane_id": int(lane_id) if in_road else None,
+            "available": physically_clear,
+            "front_ttc_s": front_ttc,
+            "rear_ttc_s": rear_ttc,
+            "front_gap_m": front_gap,
+            "rear_gap_m": rear_gap,
+            "best_target_speed_mps": best["target_speed_mps"],
+            "best_expected_return": best["expected_return"],
+            "best_predicted_risk": best["maximum_predicted_risk"],
+            "best_minimum_predicted_gap_m": best["minimum_predicted_gap_m"],
+            "candidate_evaluations": candidates,
+            "features": lane_features,
+        })
+
+    feature_array = np.asarray(flattened, dtype=np.float32)
+    if feature_array.shape != (PREDICTIVE_EDM_FEATURE_DIM,) or not np.all(np.isfinite(feature_array)):
+        raise RuntimeError("Predictive EDM produced an invalid feature vector.")
+    return {
+        "ego_lane_id": ego_lane,
+        "ego_position_xy_m": ego_position.tolist(),
+        "ego_road_s_m": ego_s,
+        "ego_speed_mps": ego_speed,
+        "lane_order": [item[0] for item in lane_order],
+        "lanes": lane_results,
+        "features": feature_array,
+        "lane_metrics_snapshot": metrics,
+    }
+
+
+def _arood_six_nearest_slot_features(self, lane_metrics=None):
+    """Six live ego-relative slots: LEFT/CURRENT/RIGHT x FRONT/REAR."""
+    ego = self.env.unwrapped.vehicle
+    ego_lane = int(ego.lane_index[2])
+    ego_speed = max(0.0, float(ego.speed))
+    metrics = self._min_ttc_by_lane() if lane_metrics is None else lane_metrics
+    result = []
+    for lane_id in (ego_lane + 1, ego_lane, ego_lane - 1):
+        values = metrics.get(lane_id, {})
+        for side in ("front", "rear"):
+            vehicle_id = values.get(f"{side}_vehicle_id")
+            gap = float(values.get(f"{side}_gap", float("inf")))
+            other_speed = values.get(f"{side}_speed")
+            ttc = float(values.get(f"{side}_ttc_buffer", float("inf")))
+            if lane_id not in range(NUM_LANES) or vehicle_id is None:
+                result.extend([0.0, 1.0, 0.0, 1.0])
+                continue
+            relative_speed = (
+                float(other_speed) - ego_speed if other_speed is not None else 0.0
+            )
+            result.extend([
+                1.0,
+                _arood_safe_norm(gap, EDM_GAP_INPUT_MAX_M),
+                _arood_safe_norm(relative_speed, SPEED_LIMIT_MPS, signed=True),
+                _arood_safe_norm(ttc, EDM_TTC_INPUT_MAX_S),
+            ])
+    array = np.asarray(result, dtype=np.float32)
+    if array.shape != (SIX_SLOT_FEATURE_DIM,) or not np.all(np.isfinite(array)):
+        raise RuntimeError("Six-nearest-slot encoder produced invalid features.")
+    return array
+
+
+def _arood_get_policy_inputs(self):
+    """Refresh ego reference once, then share the same snapshot across EDM heads."""
+    ego_state = self._encode_state()
+    metrics = self._min_ttc_by_lane()
+    slots = _arood_six_nearest_slot_features(self, metrics)
+    evaluation = _arood_evaluate_predictive_edm(self, metrics)
+    return ego_state, slots, evaluation
+
+
+HighwaySimulator.evaluate_predictive_edm = _arood_evaluate_predictive_edm
+HighwaySimulator.get_six_nearest_slot_features = _arood_six_nearest_slot_features
+HighwaySimulator.get_policy_inputs = _arood_get_policy_inputs
+HighwaySimulator.get_edm_features = lambda self: _arood_evaluate_predictive_edm(self)["features"]
+
+
+def build_predictive_lane_mask(edm_evaluation):
+    """Mask only physically impossible lanes; TTC risk remains an RL input."""
+    return np.asarray(
+        [bool(item["available"]) for item in edm_evaluation["lanes"]],
+        dtype=np.bool_
+    )
+
+
+def _predictive_policy_input(ego_state, six_slots, edm_features):
+    arrays = [
+        np.asarray(ego_state, dtype=np.float32).reshape(-1),
+        np.asarray(six_slots, dtype=np.float32).reshape(-1),
+        np.asarray(edm_features, dtype=np.float32).reshape(-1),
+    ]
+    expected = (EGO_STATE_DIM, SIX_SLOT_FEATURE_DIM, PREDICTIVE_EDM_FEATURE_DIM)
+    if tuple(len(item) for item in arrays) != expected:
+        raise ValueError(
+            f"Predictive policy input dimensions mismatch: "
+            f"{tuple(len(item) for item in arrays)} != {expected}"
+        )
+    joined = np.concatenate(arrays).astype(np.float32)
+    if not np.all(np.isfinite(joined)):
+        raise ValueError("Non-finite value in predictive policy input.")
+    return joined
+
+
+class EDMActorCritic(nn.Module):
+    """One RL decision-maker: choose target lane and continuous target speed."""
+    def __init__(self):
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(POLICY_INPUT_DIM, HIDDEN_DIM),
+            nn.ReLU(),
+            nn.Linear(HIDDEN_DIM, HIDDEN_DIM),
+            nn.ReLU(),
+        )
+        self.lane_head = nn.Linear(HIDDEN_DIM, 3)
+        self.speed_head = nn.Sequential(
+            nn.Linear(HIDDEN_DIM + 3, HIDDEN_DIM // 2),
+            nn.ReLU(),
+            nn.Linear(HIDDEN_DIM // 2, 1),
+        )
+        self.speed_log_std = nn.Parameter(
+            torch.tensor([TARGET_SPEED_LOG_STD_INIT], dtype=torch.float32)
+        )
+        self.critic_head = nn.Sequential(
+            nn.Linear(HIDDEN_DIM, HIDDEN_DIM // 2),
+            nn.ReLU(),
+            nn.Linear(HIDDEN_DIM // 2, 1),
+        )
+        self.optimizer = Adam(self.parameters(), lr=POLICY_LR)
+
+    def latent(self, ego_state, six_slots, edm_features):
+        vector = _predictive_policy_input(ego_state, six_slots, edm_features)
+        return self.encoder(to_tensor(vector).unsqueeze(0))
+
+    def value(self, ego_state, six_slots, edm_features):
+        return self.critic_head(
+            self.latent(ego_state, six_slots, edm_features)
+        ).squeeze(-1)
+
+    def _distributions(self, latent, lane_mask, lane_role_index=None):
+        logits = self.lane_head(latent)
+        mask = torch.as_tensor(lane_mask, dtype=torch.bool, device=logits.device).reshape(1, 3)
+        if not bool(mask.any()):
+            raise RuntimeError("Predictive EDM marked every lane unavailable.")
+        lane_dist = torch.distributions.Categorical(
+            logits=logits.masked_fill(~mask, -1e9)
+        )
+        if lane_role_index is None:
+            lane_role_index = torch.argmax(lane_dist.logits, dim=-1)
+        lane_index = torch.as_tensor(
+            lane_role_index, dtype=torch.long, device=latent.device
+        ).reshape(-1)
+        one_hot = F.one_hot(lane_index.clamp(0, 2), num_classes=3).to(latent.dtype)
+        mean = self.speed_head(torch.cat([latent, one_hot], dim=-1)).squeeze(-1)
+        log_std = self.speed_log_std.clamp(-3.0, 0.5).expand_as(mean)
+        return lane_dist, torch.distributions.Normal(mean, log_std.exp()), lane_index
+
+    @staticmethod
+    def _speed_log_probability(distribution, pre_tanh):
+        log_prob = distribution.log_prob(pre_tanh)
+        tanh_value = torch.tanh(pre_tanh)
+        # Include both tanh Jacobian and m/s scaling Jacobian.
+        correction = torch.log(1.0 - tanh_value.pow(2) + 1e-6)
+        correction = correction + math.log(max(SPEED_LIMIT_MPS / 2.0, 1e-6))
+        return log_prob - correction
+
+    def act(self, ego_state, six_slots, edm_evaluation, deterministic=False):
+        latent = self.latent(
+            ego_state, six_slots, edm_evaluation["features"]
+        )
+        lane_mask = build_predictive_lane_mask(edm_evaluation)
+        lane_dist, speed_dist, _ = self._distributions(latent, lane_mask)
+        lane_index = (
+            torch.argmax(lane_dist.logits, dim=-1)
+            if deterministic else lane_dist.sample()
+        )
+        pre_tanh = speed_dist.mean if deterministic else speed_dist.sample()
+        target_speed = (torch.tanh(pre_tanh) + 1.0) * 0.5 * SPEED_LIMIT_MPS
+        log_prob = (
+            lane_dist.log_prob(lane_index)
+            + self._speed_log_probability(speed_dist, pre_tanh)
+        )
+        lane_role_index = int(lane_index[0].detach().cpu().item())
+        return {
+            "lane_role_index": lane_role_index,
+            "target_speed_mps": float(target_speed[0].detach().cpu().item()),
+            "pre_tanh_target_speed": float(pre_tanh[0].detach().cpu().item()),
+            "log_probability": float(log_prob[0].detach().cpu().item()),
+            "valid_lane_mask": lane_mask.tolist(),
+        }
+
+    def evaluate_sample(self, ego_state, six_slots, edm_features,
+                        lane_mask, lane_role_index, pre_tanh_target_speed):
+        latent = self.latent(ego_state, six_slots, edm_features)
+        lane_dist, speed_dist, lane_index = self._distributions(
+            latent, lane_mask, [int(lane_role_index)]
+        )
+        pre_tanh = torch.as_tensor(
+            [float(pre_tanh_target_speed)], dtype=torch.float32, device=DEVICE
+        )
+        log_prob = (
+            lane_dist.log_prob(lane_index)
+            + self._speed_log_probability(speed_dist, pre_tanh)
+        )
+        value = self.critic_head(latent).squeeze(-1)
+        return log_prob, value
+
+
+def _arood_target_speed_controller(current_speed, target_speed):
+    """Deterministic speed-tracking controller; RL does not choose acceleration."""
+    error = float(target_speed) - float(current_speed)
+    physical_acceleration = float(np.clip(
+        TARGET_SPEED_CONTROLLER_KP * error,
+        -MAX_PHYSICAL_ACCELERATION_MPS2,
+        MAX_PHYSICAL_ACCELERATION_MPS2,
+    ))
+    return float(np.clip(
+        physical_acceleration / max(MAX_PHYSICAL_ACCELERATION_MPS2, 1e-6),
+        -1.0, 1.0
+    )), physical_acceleration
+
+
+def _arood_selected_candidate_risk(edm_evaluation, lane_role_index, target_speed):
+    lane = edm_evaluation["lanes"][int(lane_role_index)]
+    candidates = lane["candidate_evaluations"]
+    nearest = min(
+        candidates,
+        key=lambda item: abs(float(item["target_speed_mps"]) - float(target_speed))
+    )
+    return float(nearest["maximum_predicted_risk"]), nearest
+
+
+def _arood_actual_reward(collision, speed_after, transition_distance_m,
+                         predicted_risk):
+    # Progress/speed utility is non-negative: deceleration is not directly
+    # penalized. It may reduce positive progress utility, but safety can improve
+    # the total return and actual collision remains a separate terminal penalty.
+    progress_utility = float(np.clip(
+        transition_distance_m / max(SPEED_LIMIT_MPS * POLICY_DT_S, 1e-6),
+        0.0, 1.5
+    ))
+    risk_penalty = float(PREDICTED_COLLISION_PENALTY_MAX) * float(
+        np.clip(predicted_risk, 0.0, 1.0)
+    )
+    collision_penalty = float(COLLISION_PENALTY_MULTIPLIER) if collision else 0.0
+    reward = progress_utility - risk_penalty - collision_penalty
+    return float(reward), {
+        "safe_progress_utility": progress_utility,
+        "predicted_risk_score": float(predicted_risk),
+        "predicted_risk_penalty": risk_penalty,
+        "collision_penalty": collision_penalty,
+        "deceleration_penalty": 0.0,
+        "lane_change_penalty": 0.0,
+        "total_reward": float(reward),
+    }
+
+
+def _arood_update_episode_nstep(policy, transitions):
+    if not transitions:
+        return 0.0, 0.0
+    log_probs, values, returns = [], [], []
+    count = len(transitions)
+    for index, item in enumerate(transitions):
+        accumulated = 0.0
+        discount = 1.0
+        bootstrap_item = None
+        terminal = False
+        for offset in range(N_STEP_RETURN_HORIZON):
+            j = index + offset
+            if j >= count:
+                break
+            accumulated += discount * float(transitions[j]["reward"])
+            discount *= GAMMA
+            bootstrap_item = transitions[j]
+            if bool(transitions[j]["done"]):
+                terminal = True
+                break
+        if not terminal and bootstrap_item is not None:
+            accumulated += discount * float(policy.value(
+                bootstrap_item["next_ego"],
+                bootstrap_item["next_slots"],
+                bootstrap_item["next_edm"]
+            ).detach().cpu().item())
+
+        log_prob, value = policy.evaluate_sample(
+            item["ego"], item["slots"], item["edm"],
+            item["lane_mask"], item["lane_role_index"],
+            item["pre_tanh_target_speed"],
+        )
+        log_probs.append(log_prob.reshape(()))
+        values.append(value.reshape(()))
+        returns.append(accumulated)
+
+    log_prob_tensor = torch.stack(log_probs)
+    value_tensor = torch.stack(values)
+    return_tensor = torch.as_tensor(returns, dtype=torch.float32, device=DEVICE)
+    advantage = return_tensor - value_tensor
+    actor_loss = -(log_prob_tensor * advantage.detach()).mean()
+    critic_loss = F.mse_loss(value_tensor, return_tensor)
+    loss = actor_loss + VALUE_LOSS_WEIGHT * critic_loss
+    policy.optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(policy.parameters(), MAX_GRAD_NORM)
+    policy.optimizer.step()
+    return (
+        float(actor_loss.detach().cpu().item()),
+        float(critic_loss.detach().cpu().item())
+    )
+
+
+def train(simulator, policy):
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(MODEL_PATH) or ".", exist_ok=True)
+    config = {
+        "architecture": "deterministic_parallel_predictive_EDM_with_lane_target_speed_actor_critic",
+        "observation": "ego_state_plus_six_ego_relative_nearest_slots_plus_3_lane_predictive_EDM",
+        "edm": "three deterministic lane evaluators; fixed 8-policy-step rollouts; candidate target-speed grid",
+        "rl_action": "relative_target_lane_role_and_continuous_target_speed_mps",
+        "physical_controller": "deterministic target-speed proportional controller plus existing instantaneous lane transition",
+        "n_step_return_horizon": N_STEP_RETURN_HORIZON,
+        "ego_state_dimension": EGO_STATE_DIM,
+        "six_nearest_slot_dimension": SIX_SLOT_FEATURE_DIM,
+        "predictive_edm_dimension": PREDICTIVE_EDM_FEATURE_DIM,
+        "policy_input_dimension": POLICY_INPUT_DIM,
+        "simulator_frequency_hz": SIMULATION_FREQUENCY_HZ,
+        "policy_frequency_hz": POLICY_FREQUENCY_HZ,
+        "instant_lane_change_mode": INSTANT_LANE_CHANGE_MODE,
+        "lane_change_processing_steps": LANE_CHANGE_PROCESSING_STEPS,
+        "ego_position_reference": "read from simulator ego vehicle once per policy observation; shared snapshot for all lane evaluators",
+        "lane_change_availability": "road boundary and present physical body/longitudinal overlap only; TTC risk remains information",
+        "deceleration_penalty": 0.0,
+    }
+    with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
+        json.dump(config, handle, indent=2, ensure_ascii=False)
+
+    episode_rows, reward_history = [], []
+    for episode in range(NUM_ONLINE_EPISODES):
+        simulator._trace_phase = "predictive_edm_lane_speed"
+        simulator._trace_episode = episode + 1
+        simulator.reset(seed=SEED + episode)
+        ego_state, slots, edm_eval = simulator.get_policy_inputs()
+        record_episode_start(simulator, "predictive_edm_lane_speed", episode + 1, ego_state)
+
+        transitions = []
+        episode_return = speed_sum = safe_distance = 0.0
+        lane_changes = collisions = steps = 0
+        started = time.time()
+
+        for step_index in range(MAX_EPISODE_STEPS):
+            ego = simulator.env.unwrapped.vehicle
+            current_lane = int(ego.lane_index[2])
+            speed_before = float(ego.speed)
+            road_s_before = float(simulator._road_longitudinal_position(ego))
+            vehicles_before = snapshot_simulator_vehicles(simulator)
+
+            # The Actor chooses objectives, not physical operations.
+            decision = policy.act(ego_state, slots, edm_eval, deterministic=False)
+            lane_role_index = int(decision["lane_role_index"])
+            lane_delta = lane_role_index - 1
+            target_lane = int(current_lane - lane_delta)
+            target_speed = float(decision["target_speed_mps"])
+            normalized_acceleration, physical_acceleration = _arood_target_speed_controller(
+                speed_before, target_speed
+            )
+            simulator_action = np.asarray([
+                normalized_acceleration,
+                1.0 if target_lane != current_lane else 0.0
+            ], dtype=np.float32)
+
+            next_state, _, done, info = simulator.step(
+                simulator_action,
+                sampled_action=np.asarray([target_speed, target_lane], dtype=np.float32),
+                safety_info={
+                    "requested_target_lane_id": target_lane,
+                    "executed_target_lane_id": target_lane,
+                    "lane_change_blocked": False,
+                    "lane_request_trace_id": None,
+                    "high_level_target_speed_mps": target_speed,
+                    "controller_acceleration_mps2": physical_acceleration,
+                },
+            )
+            next_ego = simulator.env.unwrapped.vehicle
+            speed_after = float(next_ego.speed)
+            collision = bool(info.get("collision", False))
+            road_s_after = float(simulator._road_longitudinal_position(next_ego))
+            distance = max(0.0, road_s_after - road_s_before)
+            selected_risk, selected_candidate = _arood_selected_candidate_risk(
+                edm_eval, lane_role_index, target_speed
+            )
+            reward, reward_components = _arood_actual_reward(
+                collision, speed_after, distance, selected_risk
+            )
+
+            next_ego_state, next_slots, next_edm_eval = simulator.get_policy_inputs()
+            next_edm = next_edm_eval["features"]
+            if not collision:
+                safe_distance += distance
+            if bool(info.get("lane_change_completed_instantly", False)):
+                lane_changes += 1
+            if collision:
+                collisions += 1
+            steps = step_index + 1
+            episode_return += reward
+            speed_sum += speed_after
+
+            transitions.append({
+                "ego": ego_state.copy(),
+                "slots": slots.copy(),
+                "edm": edm_eval["features"].copy(),
+                "lane_mask": decision["valid_lane_mask"],
+                "lane_role_index": lane_role_index,
+                "pre_tanh_target_speed": decision["pre_tanh_target_speed"],
+                "reward": reward,
+                "done": bool(done),
+                "next_ego": next_ego_state.copy(),
+                "next_slots": next_slots.copy(),
+                "next_edm": next_edm.copy(),
+            })
+
+            if TRAJECTORY_RECORDING_ENABLED:
+                append_trajectory_record({
+                    "record_type": "transition",
+                    "schema_version": 3,
+                    "run_id": TRAJECTORY_RUN_ID,
+                    "phase": "predictive_edm_lane_speed",
+                    "episode_number": episode + 1,
+                    "step": steps,
+                    "ego_position_before_xy_m": next((v["position_xy_m"] for v in vehicles_before if v.get("is_ego")), None),
+                    "ego_state_before": ego_state.tolist(),
+                    "ego_state_after": next_ego_state.tolist(),
+                    "six_nearest_slots_before": slots.tolist(),
+                    "six_nearest_slots_after": next_slots.tolist(),
+                    "edm_lane_evaluations": edm_eval["lanes"],
+                    "edm_features_before": edm_eval["features"].tolist(),
+                    "edm_features_after": next_edm.tolist(),
+                    "sampled_target_lane_role": lane_role_index,
+                    "target_lane_id": target_lane,
+                    "target_speed_mps": target_speed,
+                    "controller_acceleration_mps2": physical_acceleration,
+                    "selected_candidate_prediction": selected_candidate,
+                    "reward": reward,
+                    "reward_components": reward_components,
+                    "collision": collision,
+                    "safe_distance_increment_m": distance if not collision else 0.0,
+                    "vehicles_before": vehicles_before,
+                    "vehicles_after": snapshot_simulator_vehicles(simulator),
+                    "done": bool(done),
+                })
+
+            ego_state, slots, edm_eval = next_ego_state, next_slots, next_edm_eval
+            if done:
+                break
+
+        actor_loss, critic_loss = _arood_update_episode_nstep(policy, transitions)
+        elapsed = time.time() - started
+        row = {
+            "episode": episode + 1,
+            "episode_return": float(episode_return),
+            "steps": int(steps),
+            "collisions": int(collisions),
+            "collision_incidence": int(collisions > 0),
+            "safe_travel_distance_m": float(safe_distance),
+            "mean_speed_mps": float(speed_sum / max(steps, 1)),
+            "lane_changes": int(lane_changes),
+            "mean_actor_loss": actor_loss,
+            "mean_critic_loss": critic_loss,
+            "elapsed_seconds": float(elapsed),
+        }
+        episode_rows.append(row)
+        reward_history.append(episode_return)
+        _append_metrics_csv(row)
+        with open(METRICS_JSONL_PATH, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+        print(
+            f"[EP {episode + 1:03d}/{NUM_ONLINE_EPISODES}] "
+            f"return={episode_return:.2f} collisions={collisions} "
+            f"safe_distance={safe_distance:.1f}m mean_speed={row['mean_speed_mps']:.2f}m/s "
+            f"lane_changes={lane_changes} steps={steps} {elapsed:.1f}s"
+        )
+        if (episode + 1) % CHECKPOINT_INTERVAL_EPISODES == 0:
+            torch.save(policy.state_dict(), MODEL_PATH)
+
+    torch.save(policy.state_dict(), MODEL_PATH)
+    if reward_history:
+        plt.figure()
+        plt.plot(np.arange(1, len(reward_history) + 1), reward_history)
+        plt.xlabel("Episode")
+        plt.ylabel("Episode return")
+        plt.title("AROOD Predictive EDM — Lane and Target Speed")
+        plt.tight_layout()
+        plt.savefig(reward_path)
+        plt.close()
+    summary = {
+        "episodes": len(episode_rows),
+        "mean_collision_incidence": float(np.mean([r["collision_incidence"] for r in episode_rows])) if episode_rows else 0.0,
+        "mean_safe_travel_distance_m": float(np.mean([r["safe_travel_distance_m"] for r in episode_rows])) if episode_rows else 0.0,
+        "mean_speed_mps": float(np.mean([r["mean_speed_mps"] for r in episode_rows])) if episode_rows else 0.0,
+        "mean_lane_changes": float(np.mean([r["lane_changes"] for r in episode_rows])) if episode_rows else 0.0,
+    }
+    with open(os.path.join(OUTPUT_DIR, "training_summary.json"), "w", encoding="utf-8") as handle:
+        json.dump(summary, handle, indent=2)
+    print("[TRAINING SUMMARY]", summary)
+    return {"policy": policy, "episodes": episode_rows, "summary": summary}
+
+
+def main():
+    print("PyTorch:", torch.__version__)
+    print("Device:", DEVICE)
+    print(
+        "AROOD architecture: deterministic three-lane predictive EDM; "
+        "six nearest slots; RL target-lane + target-speed selection; "
+        "deterministic speed controller; instantaneous lane changes."
+    )
+    print(
+        f"Timing: simulator={SIMULATION_FREQUENCY_HZ}Hz, policy={POLICY_FREQUENCY_HZ}Hz, "
+        f"EDM horizon={EDM_PREDICTION_HORIZON_STEPS} policy steps, "
+        f"RL n-step return={N_STEP_RETURN_HORIZON}, gamma={GAMMA}."
+    )
+    simulator = create_highway_simulator()
+    policy = EDMActorCritic().to(DEVICE)
+    print(
+        f"Input dimensions: ego={EGO_STATE_DIM}, six_slots={SIX_SLOT_FEATURE_DIM}, "
+        f"predictive_EDM={PREDICTIVE_EDM_FEATURE_DIM}, total={POLICY_INPUT_DIM}."
+    )
+    train(simulator, policy)
+
 
 
 if __name__ == "__main__":
