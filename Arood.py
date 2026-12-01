@@ -352,8 +352,8 @@ def _vehicle_overlaps_lane_corridor(road, vehicle, lane_index):
 
 # --- Experiment identity and outputs ---
 EXPERIMENT_NAME = "AROOD_EDM_ActorCritic"
-OUTPUT_DIR = "Q_EDM_AC_new"
-MODEL_PATH = os.path.join("policy", "Q_EDM_AC_new2.pt")
+OUTPUT_DIR = "Q_EDM_AC_Lane123"
+MODEL_PATH = os.path.join("policy", "Q_EDM_AC_Lane123.pt")
 reward_path = os.path.join(OUTPUT_DIR, "training_return2.png")
 METRICS_CSV_PATH = os.path.join(OUTPUT_DIR, "training_metrics2.csv")
 METRICS_JSONL_PATH = os.path.join(OUTPUT_DIR, "training_metrics2.jsonl")
@@ -2850,7 +2850,7 @@ def train(simulator, policy):
         if key.isupper() and isinstance(value, (str, int, float, bool, type(None), list, tuple, dict))
     }
     config_record.update({
-        "architecture": "EDM_conditioned_shared_encoder_actor_critic",
+        "architecture": "EDM_conditioned_actor_critic_absolute_lane_selection_v2",
         "actor_input": "ego_state_with_absolute_lane_one_hot_plus_fixed_absolute_Lane_1_2_3_12D_EDM",
         "critic_input": "ego_state_with_absolute_lane_one_hot_plus_fixed_absolute_Lane_1_2_3_12D_EDM",
         "edm_slot_update": "reselect_nearest_front_and_rear_within_each_fixed_absolute_lane_each_decision",
