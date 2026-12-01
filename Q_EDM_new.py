@@ -2076,9 +2076,9 @@ def _safe_spawn_position(self, lane_id, longitudinal, minimum_gap, enforce_cross
 def _initialize_continuous_traffic(self):
     """Create staggered front queues with two slower front vehicles per lane.
 
-    Subsequent physical-step maintenance restores the two-vehicle front
-    coverage in every lane as the ego overtakes traffic. Rear-side traffic
-    continues through the ordinary rear-boundary recycling path.
+    Subsequent physical-step maintenance restores a two-vehicle front queue
+    only in lanes that fall below the target. No rear vehicles are spawned;
+    overtaken front vehicles naturally populate rear observation slots.
     """
     env = self.env.unwrapped
     ego = env.vehicle
