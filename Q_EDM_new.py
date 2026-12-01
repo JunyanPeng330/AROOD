@@ -428,7 +428,7 @@ TRAFFIC_TARGET_COUNT = None
 TRAFFIC_EXPECTED_REFERENCE_POPULATION = None
 TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE = 2
 TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE = 2
-TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE = 1
+TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE = 0
 MIN_INITIAL_GAP_M = 100.0
 MIN_INSERTION_GAP_M = 200.0
 TRAFFIC_MIN_SPEED_MPS = 25.0
@@ -623,7 +623,7 @@ def record_episode_start(simulator, phase, episode_number, initial_state):
         "traffic_max_surrounding_vehicles": None,
         "traffic_population_cap_enabled": False,
         "traffic_episode_population_target": None,
-        "traffic_design": "uncapped_staggered_overtaking_with_per_lane_front_coverage",
+        "traffic_design": "front_queue_replenishment_natural_rear_traffic",
         "traffic_initial_front_vehicles_per_lane": int(TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE),
         "traffic_initial_rear_vehicles_per_lane": int(TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE),
         "traffic_front_max_speed_mps": float(TRAFFIC_MAX_SPEED_MPS),
@@ -1060,7 +1060,7 @@ class HighwaySimulator:
             "[ADT TRAFFIC SCENARIO]",
             "population_cap=NONE",
             f"initial_front_vehicles_per_lane={TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE}",
-            f"minimum_front_vehicles_per_lane={TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE}",
+            f"front_replenishment_target_per_lane={TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE}",
             f"reference_front=+{TRAFFIC_REFERENCE_FRONT_M:.0f}m",
             f"reference_rear=-{TRAFFIC_REFERENCE_REAR_M:.0f}m",
             f"entry_buffer={TRAFFIC_ENTRY_BUFFER_M:.0f}m",
@@ -2106,25 +2106,8 @@ def _initialize_continuous_traffic(self):
             _spawn_traffic_vehicle(self, lane_id, longitudinal, speed, traffic_role="front")
             spawned += 1
 
-    # Rear traffic is deliberately ordinary ADT traffic: one vehicle per lane
-    # begins behind the ego and retains the wider 25-50 m/s profile range.
-    rear_offsets = {0: 120.0, 1: 240.0, 2: 360.0}
-    for lane_id in range(NUM_LANES):
-        for rear_index in range(TRAFFIC_INITIAL_REAR_VEHICLES_PER_LANE):
-            offset = rear_offsets[lane_id] + 180.0 * rear_index
-            longitudinal = ego_s - offset
-            if not _safe_spawn_position(
-                self, lane_id, longitudinal, MIN_INITIAL_GAP_M
-            ):
-                raise RuntimeError(
-                    "Could not initialize ordinary rear traffic: "
-                    f"lane={lane_id}, offset={offset:.1f}m"
-                )
-            speed = random.uniform(TRAFFIC_MIN_SPEED_MPS, TRAFFIC_REAR_MAX_SPEED_MPS)
-            _spawn_traffic_vehicle(
-                self, lane_id, longitudinal, speed, traffic_role="rear"
-            )
-            spawned += 1
+    # Current experiment intentionally starts without rear traffic.
+    # Rear slots become populated naturally as the ego overtakes front cars.
 
     self._traffic_spawn_count = spawned
     self._traffic_removal_count = 0
@@ -2155,7 +2138,7 @@ def _initialize_continuous_traffic(self):
         f"vehicles={spawned}",
         f"front_vehicles_per_lane={front_coverage}",
         f"front_speed_range={TRAFFIC_MIN_SPEED_MPS:.0f}-{TRAFFIC_MAX_SPEED_MPS:.0f}m/s",
-        f"rear_speed_range={TRAFFIC_MIN_SPEED_MPS:.0f}-{TRAFFIC_REAR_MAX_SPEED_MPS:.0f}m/s",
+        "initial_rear_vehicles_per_lane=0; rear_replenishment=disabled",
         f"ego_target_speed={SPEED_LIMIT_MPS:.0f}m/s",
         f"profiles={self._adt_profile_counts}",
         f"reference=+{TRAFFIC_REFERENCE_FRONT_M:.0f}/-{TRAFFIC_REFERENCE_REAR_M:.0f}m",
@@ -2380,70 +2363,77 @@ def _adt_slot_diagnostics(self, slots):
     self._adt_last_slot_uids = current
 
 
-def _spawn_boundary_replacement(self, side):
-    """Spawn an uncapped replacement at the matching distant road boundary.
+def _spawn_boundary_replacement(self, side, lane_id=None):
+    """Spawn a slower front vehicle at the distant front reference boundary.
 
-    Front exits are replaced at the distant front boundary, preferring the
-    lane with the fewest vehicles ahead. Rear exits retain ordinary rear-side
-    replacement and are not diverted into the overtaking queue.
+    Rear-side spawning is intentionally disabled in the current experiment.
+    Rear observation slots are populated naturally by front vehicles after
+    the ego overtakes them.
     """
-    if side not in ("front", "rear"):
-        raise ValueError(f"Unknown traffic exit side: {side}")
+    if side != "front":
+        return False
+
     ego = self.env.unwrapped.vehicle
     road = self.env.unwrapped.road
     ego_s = _road_s(self, ego)
 
-    side_counts = {lane: 0 for lane in range(NUM_LANES)}
+    # A caller repairing a specific lane must never place its replacement
+    # into another lane. If no lane is supplied, choose the least-populated
+    # front lane as a defensive fallback.
+    front_counts = {lane: 0 for lane in range(NUM_LANES)}
     for vehicle in road.vehicles:
         if vehicle is ego:
             continue
         try:
             lane = int(vehicle.lane_index[2])
             delta = _road_s(self, vehicle) - ego_s
-            is_relevant_side_vehicle = (
+            is_slower_front = (
                 delta > 0.0
                 and float(vehicle.speed) < SPEED_LIMIT_MPS
-                and float(getattr(vehicle, "_arood_desired_speed", TRAFFIC_REAR_MAX_SPEED_MPS))
-                    < SPEED_LIMIT_MPS
-                if side == "front" else delta < 0.0
+                and float(getattr(
+                    vehicle, "_arood_desired_speed", TRAFFIC_MAX_SPEED_MPS
+                )) < SPEED_LIMIT_MPS
+                and getattr(vehicle, "_arood_traffic_role", "front") == "front"
+                and not bool(getattr(vehicle, "crashed", False))
             )
-            if lane in side_counts and is_relevant_side_vehicle:
-                side_counts[lane] += 1
+            if lane in front_counts and is_slower_front:
+                front_counts[lane] += 1
         except (AttributeError, TypeError, ValueError, IndexError):
             continue
 
-    lane_order = sorted(range(NUM_LANES), key=lambda lane: (side_counts[lane], lane))
-    side_speed_max = (
-        TRAFFIC_MAX_SPEED_MPS if side == "front" else TRAFFIC_REAR_MAX_SPEED_MPS
-    )
-    speed = random.uniform(TRAFFIC_MIN_SPEED_MPS, side_speed_max)
-    if side == "front":
-        spawn_min, spawn_max = TRAFFIC_FRONT_SPAWN_MIN_M, TRAFFIC_FRONT_SPAWN_MAX_M
-    else:
-        spawn_min, spawn_max = TRAFFIC_REAR_SPAWN_MIN_M, TRAFFIC_REAR_SPAWN_MAX_M
+    if lane_id is None:
+        lane_id = min(front_counts, key=lambda lane: (front_counts[lane], lane))
+    lane_id = int(lane_id)
+    if lane_id not in range(NUM_LANES):
+        raise ValueError(f"Invalid front-replacement lane: {lane_id}")
 
-    for attempt in range(BOUNDARY_SPAWN_MAX_ATTEMPTS):
-        lane_id = lane_order[attempt % len(lane_order)]
-        direction = 1.0 if side == "front" else -1.0
-        longitudinal = ego_s + direction * random.uniform(spawn_min, spawn_max)
+    speed = random.uniform(TRAFFIC_MIN_SPEED_MPS, TRAFFIC_MAX_SPEED_MPS)
+    for _attempt in range(BOUNDARY_SPAWN_MAX_ATTEMPTS):
+        longitudinal = ego_s + random.uniform(
+            TRAFFIC_FRONT_SPAWN_MIN_M, TRAFFIC_FRONT_SPAWN_MAX_M
+        )
         if not _safe_spawn_position(
             self, lane_id, longitudinal, MIN_INSERTION_GAP_M,
             enforce_cross_lane_stagger=False,
         ):
             continue
         _spawn_traffic_vehicle(
-            self, lane_id, longitudinal, speed, traffic_role=side
+            self, lane_id, longitudinal, speed, traffic_role="front"
         )
         self._traffic_spawn_count += 1
-        self._traffic_pending_replacements_by_side[side] = max(
-            0, self._traffic_pending_replacements_by_side[side] - 1
-        )
         return True
     return False
 
 
 def _maintain_continuous_traffic(self):
-    """Retain traffic through the asymmetric reference window and entry buffers."""
+    """Maintain the reference window and replenish front queues only.
+
+    Each lane starts with two slower front vehicles. During driving, if a
+    lane falls below two eligible front vehicles, replacements are attempted
+    specifically in that lane from the distant front boundary. Rear traffic
+    is never spawned or replenished; overtaken front vehicles naturally
+    populate the rear observation slots.
+    """
     road = self.env.unwrapped.road
     ego = self.env.unwrapped.vehicle
     ego_s = _road_s(self, ego)
@@ -2453,8 +2443,6 @@ def _maintain_continuous_traffic(self):
     for vehicle in list(road.vehicles):
         if vehicle is ego:
             continue
-        # A collided background vehicle is removed rather than forced to
-        # maintain the speed floor or recycled into the traffic stream.
         if bool(getattr(vehicle, "crashed", False)):
             removed += 1
             print(
@@ -2462,7 +2450,7 @@ def _maintain_continuous_traffic(self):
                 f"traffic_uid={getattr(vehicle, '_arood_traffic_uid', str(id(vehicle)))}",
                 f"lane={getattr(vehicle, 'lane_index', None)}",
                 f"speed_mps={float(getattr(vehicle, 'speed', 0.0)):.3f}",
-                "replacement=none",
+                "replacement=front-queue-only",
             )
             continue
 
@@ -2482,75 +2470,63 @@ def _maintain_continuous_traffic(self):
 
         relative_s = s - ego_s
         if relative_s > TRAFFIC_FRONT_RECYCLE_BOUNDARY_M:
+            # The vehicle has left the far-front reference window. Queue
+            # replenishment below is based on the actual lane count.
             removed += 1
-            self._traffic_pending_replacements_by_side["front"] += 1
             continue
         if relative_s < -TRAFFIC_REAR_RECYCLE_BOUNDARY_M:
+            # This is normally an overtaken front vehicle. Remove it at the
+            # rear boundary without creating a replacement behind the ego.
             removed += 1
-            self._traffic_pending_replacements_by_side["rear"] += 1
             continue
         kept.append(vehicle)
 
     road.vehicles = kept
     self._traffic_removal_count += removed
 
-    # Restore the experiment's defining invariant: every lane retains at
-    # least one slower front vehicle. New vehicles are created only at the
-    # distant front boundary and enter the visible region through normal motion.
-    front_counts = {lane: 0 for lane in range(NUM_LANES)}
-    for vehicle in road.vehicles:
-        if vehicle is ego:
-            continue
-        try:
-            lane_id = int(vehicle.lane_index[2])
-            is_slower_front = (
-                _road_s(self, vehicle) > ego_s
-                and float(vehicle.speed) < SPEED_LIMIT_MPS
-                and float(getattr(vehicle, "_arood_desired_speed", TRAFFIC_REAR_MAX_SPEED_MPS))
-                    < SPEED_LIMIT_MPS
-            )
-            if lane_id in front_counts and is_slower_front:
-                front_counts[lane_id] += 1
-        except (AttributeError, TypeError, ValueError, IndexError):
-            continue
+    def _front_counts_by_lane():
+        counts = {lane: 0 for lane in range(NUM_LANES)}
+        current_ego_s = _road_s(self, ego)
+        for candidate in road.vehicles:
+            if candidate is ego or bool(getattr(candidate, "crashed", False)):
+                continue
+            try:
+                lane = int(candidate.lane_index[2])
+                is_slower_front = (
+                    _road_s(self, candidate) > current_ego_s
+                    and float(candidate.speed) < SPEED_LIMIT_MPS
+                    and float(getattr(
+                        candidate, "_arood_desired_speed", TRAFFIC_MAX_SPEED_MPS
+                    )) < SPEED_LIMIT_MPS
+                    and getattr(candidate, "_arood_traffic_role", "front") == "front"
+                )
+                if lane in counts and is_slower_front:
+                    counts[lane] += 1
+            except (AttributeError, TypeError, ValueError, IndexError):
+                continue
+        return counts
 
+    # Restore only the front queue in the lane that actually needs it.
+    # Two is the target queue size, not a global population requirement.
+    front_counts = _front_counts_by_lane()
     for lane_id in range(NUM_LANES):
         while front_counts[lane_id] < TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE:
-            if not _spawn_boundary_replacement(self, "front"):
+            if not _spawn_boundary_replacement(self, "front", lane_id=lane_id):
                 break
-            front_counts = {lane: 0 for lane in range(NUM_LANES)}
-            for vehicle in road.vehicles:
-                if vehicle is ego:
-                    continue
-                try:
-                    lane = int(vehicle.lane_index[2])
-                    is_slower_front = (
-                        _road_s(self, vehicle) > ego_s
-                        and float(vehicle.speed) < SPEED_LIMIT_MPS
-                        and float(getattr(vehicle, "_arood_desired_speed", TRAFFIC_REAR_MAX_SPEED_MPS))
-                            < SPEED_LIMIT_MPS
-                    )
-                    if lane in front_counts and is_slower_front:
-                        front_counts[lane] += 1
-                except (AttributeError, TypeError, ValueError, IndexError):
-                    continue
+            front_counts = _front_counts_by_lane()
 
-    # Rear-side exits are replenished normally, independently of front coverage.
-    while self._traffic_pending_replacements_by_side["rear"] > 0:
-        if not _spawn_boundary_replacement(self, "rear"):
-            break
-    # Passed front vehicles also feed the rolling front queue, without a cap.
-    while self._traffic_pending_replacements_by_side["front"] > 0:
-        if not _spawn_boundary_replacement(self, "front"):
-            break
+    # No rear-side pending replacements: rear vehicles arise only by
+    # overtaking and are never artificially introduced in this stage.
+    self._traffic_pending_replacements_by_side["rear"] = 0
+    self._traffic_pending_replacements_by_side["front"] = 0
 
     return {
         "population": len(road.vehicles) - 1,
         "spawned_total": int(self._traffic_spawn_count),
         "removed_total": int(self._traffic_removal_count),
-        "pending_replacements": int(sum(self._traffic_pending_replacements_by_side.values())),
-        "pending_front_replacements": int(self._traffic_pending_replacements_by_side["front"]),
-        "pending_rear_replacements": int(self._traffic_pending_replacements_by_side["rear"]),
+        "pending_replacements": 0,
+        "pending_front_replacements": 0,
+        "pending_rear_replacements": 0,
     }
 
 
@@ -2571,45 +2547,26 @@ def _assert_continuous_traffic_invariant(self, where):
         if not bool(getattr(v, "crashed", False))
         and (
             float(v.speed) < TRAFFIC_MIN_SPEED_MPS - 1e-6
-            or float(v.speed) > (
-                TRAFFIC_REAR_MAX_SPEED_MPS
-                if getattr(v, "_arood_traffic_role", "front") == "rear"
-                else TRAFFIC_MAX_SPEED_MPS
-            ) + 1e-6
+            or float(v.speed) > TRAFFIC_MAX_SPEED_MPS + 1e-6
         )
     ]
     if offenders:
         raise RuntimeError(
-            f"Background traffic violated configured speed range at {where}: {offenders}"
+            f"Background traffic violated current-stage speed range at {where}: {offenders}"
         )
     if any(int(v.lane_index[2]) not in range(NUM_LANES) for v in vehicles):
         raise RuntimeError(f"Background vehicle has an invalid lane at {where}.")
 
     ego_s = _road_s(self, ego)
-    front_counts = {lane: 0 for lane in range(NUM_LANES)}
     for vehicle in vehicles:
         relative_s = _road_s(self, vehicle) - ego_s
         if relative_s > TRAFFIC_FRONT_RECYCLE_BOUNDARY_M + 1e-6:
             raise RuntimeError(f"Vehicle beyond front recycling boundary at {where}.")
         if relative_s < -TRAFFIC_REAR_RECYCLE_BOUNDARY_M - 1e-6:
             raise RuntimeError(f"Vehicle beyond rear recycling boundary at {where}.")
-        if (
-            relative_s > 0.0
-            and float(vehicle.speed) < SPEED_LIMIT_MPS
-            and float(getattr(vehicle, "_arood_desired_speed", TRAFFIC_REAR_MAX_SPEED_MPS))
-                < SPEED_LIMIT_MPS
-        ):
-            front_counts[int(vehicle.lane_index[2])] += 1
-
-    missing_lanes = [
-        lane for lane, count in front_counts.items()
-        if count < TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE
-    ]
-    if missing_lanes:
-        raise RuntimeError(
-            f"Front-vehicle coverage invariant failed at {where}: "
-            f"front_counts={front_counts}, missing_lanes={missing_lanes}"
-        )
+    # Front queue counts are intentionally not a hard invariant. A safe
+    # boundary insertion can fail temporarily; maintenance retries on the
+    # next physical step rather than crashing the training episode.
     return True
 
 
@@ -3142,7 +3099,7 @@ def main():
     )
     print(
         f"ADT: uncapped traffic; initial front vehicles/lane={TRAFFIC_INITIAL_FRONT_VEHICLES_PER_LANE}; "
-        f"minimum front vehicles/lane={TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE}; "
+        f"front replenishment target/lane={TRAFFIC_MIN_FRONT_VEHICLES_PER_LANE}; no rear spawning; "
         f"traffic speed={TRAFFIC_MIN_SPEED_MPS:.1f}-{TRAFFIC_MAX_SPEED_MPS:.1f}m/s "
         f"(front), rear max={TRAFFIC_REAR_MAX_SPEED_MPS:.1f}m/s."
     )
