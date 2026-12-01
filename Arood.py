@@ -1,22 +1,19 @@
-"""
-Q_EDM_ActorCritic.py
+"""AROOD Predictive EDM lane-and-speed Actor-Critic baseline.
 
-New AROOD baseline:
-- Preserves the continuous three-lane ADT efficiency-testing simulator from
-  diagnostics/Q_criticEDM.py.
-- Replaces six raw surrounding-vehicle policy slots with a 6D ego state.
-- Builds a fixed-order 12D EDM representation (three absolute lanes x
-  front/rear TTC-to-clearance and physical bumper GAP).
-- Supplies the identical [ego state, EDM] representation to Actor and Critic.
-- EDM provides instantaneous TTC/GAP measurements. A selected-lane 3-second
-  physical-TTC warning contributes a modest predicted-risk penalty to RL reward;
-  it never vetoes, overrides, or rewrites the learned action.
-- The Actor learns LEFT / KEEP / RIGHT and continuous acceleration.
-- The only action mask enforces physical road boundaries.
-- Native HighwayEnv geometry remains authoritative for collisions.
-
-This is a separate experiment file; Q_criticEDM.py is not modified.
-"""
+- Preserves the existing HighwayEnv simulator settings and continuous ADT traffic.
+- Retains six dynamically refreshed ego-relative nearest slots (front/rear for
+  LEFT, CURRENT and RIGHT).
+- Adds three deterministic, parallel lane evaluators. Each evaluates physical
+  availability, TTC/gaps, predicted short-term risk, candidate target speeds,
+  and multi-step expected return.
+- The RL Actor selects a target lane and continuous target speed; it does not
+  learn KEEP/CHANGE or acceleration/deceleration as independent actions.
+- A deterministic target-speed controller converts the selected speed into
+  longitudinal acceleration. Instantaneous lane changes remain enabled.
+- All lane evaluators share one freshly sampled authoritative ego state and
+  traffic snapshot at each policy decision.
+- The Critic learns from actual simulator outcomes using an eight-step return.
+- EDM predictions are information for RL, not a learned policy or safety override."""
 
 """Q_EDM.py — EDM-conditioned stochastic Actor-Critic experiment.
 
@@ -3448,7 +3445,7 @@ class EDMActorCritic(nn.Module):
 
     def latent(self, ego_state, six_slots, edm_features):
         vector = _predictive_policy_input(ego_state, six_slots, edm_features)
-        return self.encoder(to_tensor(vector))
+        return self.encoder(to_tensor(vector).unsqueeze(0))
 
     def value(self, ego_state, six_slots, edm_features):
         return self.critic_head(
