@@ -2858,7 +2858,7 @@ def train(simulator, policy):
         "edm": "instantaneous front/rear TTC and GAP, two-second following-distance margin M, and estimated steady following speed",
         "following_time_headway_s": FOLLOWING_TIME_HEADWAY_S,
         "following_distance_margin": "M = front_bumper_gap - 2_seconds * current_front_vehicle_speed",
-        "steady_speed_estimate": "current front-vehicle speed; speed-limit value used as an unbounded-front reference when no front vehicle exists",
+        "steady_speed_estimate": "current front-vehicle speed when present; no-front case is represented as an unbounded lane opportunity, not a prescribed speed",
         "rl_action": "absolute_target_lane_id_0_1_2_and_direct_normalized_acceleration",
         "physical_controller": "none; RL acceleration is passed directly to native vehicle dynamics",
         "edm_action_mask": False,
