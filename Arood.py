@@ -903,11 +903,10 @@ class EDMActorCritic(nn.Module):
 
 
 class HighwaySimulator:
-    """Highway-env wrapper with ADT traffic and six ego observation slots.
+    """Highway-env wrapper with ADT traffic and fixed absolute-lane EDM slots.
 
-    The Actor observation contains vehicle kinematics and ego-relative context.
-    Instantaneous TTC/GAP features for current, left and right lane roles are
-    exposed separately through get_critic_edm_features() for the Critic only.
+    The Actor and Critic share ego kinematics, absolute ego-lane identity,
+    and instantaneous TTC/GAP features for fixed Lane 1/2/3.
     """
 
     def __init__(self, state_dim=STATE_DIM, action_dim=ACTION_DIM,
@@ -1560,8 +1559,9 @@ class HighwaySimulator:
         source_lane_id = int(ego.lane_index[2])
         acceleration = float(np.clip(action[0], -1.0, 1.0))
         lane_action_id = int(np.clip(np.rint(action[1]), 0, 1))
-        lane_name = ("KEEP", "CHANGE")[lane_action_id]
+        lane_execution = ("KEEP", "CHANGE")[lane_action_id]
         requested_target_lane_id = int(safety_info.get("executed_target_lane_id", safety_info.get("requested_target_lane_id", source_lane_id)))
+        lane_name = target_lane_id_to_label(requested_target_lane_id)
 
         lane_changed = False
         lane_rejection_reason = safety_info.get("lane_change_rejection_reason", "none")
@@ -1796,6 +1796,9 @@ class HighwaySimulator:
             "lane_action_index": lane_action_id,
             "lane_action_delta": (int(requested_target_lane_id - source_lane_id) if lane_changed else 0),
             "lane_action_name": lane_name,
+            "lane_execution": lane_execution,
+            "selected_target_lane_id": int(requested_target_lane_id),
+            "selected_target_lane_label": target_lane_id_to_label(requested_target_lane_id),
             "current_lane_id": source_lane_id,
             "requested_target_lane_id": requested_target_lane_id,
             "accepted_target_lane_id": int(ego_after.lane_index[2]),
@@ -2668,7 +2671,7 @@ def _get_edm_features_fixed_lane_order(self):
 
 
 def _get_edm_slot_assignments(self):
-    """Diagnostic identities and signed positions for the six live slots."""
+    """Diagnostic identities and signed positions for six fixed-lane slots."""
     metrics = self._min_ttc_by_lane()
     ego_lane_id = int(self.env.unwrapped.vehicle.lane_index[2])
     assignments = {}
@@ -2696,7 +2699,7 @@ def _get_edm_slot_assignments(self):
     return assignments
 
 
-# Actor and Critic receive identical, freshly selected ego-relative EDM slots.
+# Actor and Critic receive identical EDM features in fixed absolute Lane 1/2/3 order.
 HighwaySimulator._encode_state = _encode_ego_state
 HighwaySimulator.get_critic_edm_features = _get_edm_features_fixed_lane_order
 HighwaySimulator.get_edm_features = _get_edm_features_fixed_lane_order
@@ -2925,9 +2928,8 @@ def train(simulator, policy):
             speed_after = float(next_ego.speed)
             collision = bool(info.get("collision", False))
             speed_change = speed_after - speed_before
-            # Use the pre-action TTC snapshot in the lane selected by this
-            # action (KEEP=current lane; CHANGE=the instantaneous destination).
-            # The actual collision penalty remains a separate terminal signal.
+            # Use the pre-action TTC snapshot for the absolute target lane
+            # selected by the Actor. Actual collision remains a separate signal.
             predicted_collision_ttc = _predicted_collision_ttc_for_lane(
                 info.get("edm_pre_action_by_lane", {}), target_lane_id
             )
