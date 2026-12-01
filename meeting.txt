@@ -393,5 +393,205 @@ collision outcomes.
 
 The research objective is SAFETY FIRST, followed by efficient safely
 travelled distance.
-
 END OF DESIGN SUMMARY
+
+
+14. IMPLEMENTED DESIGN UPDATE — PROCESSED EDM POLICY INPUT
+----------------------------------------------------------
+
+This section records the current implementation in Arood_NEW.py and
+supersedes earlier descriptions in this document wherever they conflict,
+especially the LEFT/CURRENT/RIGHT lane-role naming and the use of six raw
+surrounding-vehicle slots as direct neural-network inputs.
+
+14.1 FIXED ABSOLUTE LANE IDENTITIES
+
+All three lane evaluators use the agreed fixed absolute lane IDs:
+
+  - Lane 1: policy lane ID 0
+  - Lane 2: policy lane ID 1
+  - Lane 3: policy lane ID 2
+
+The EDM feature vector always follows Lane 1, Lane 2, Lane 3 order,
+regardless of which lane the ego currently occupies. The ego's current
+lane is represented separately in its ego-state one-hot features. Do not
+rename these evaluators as LEFT, CURRENT and RIGHT, because those are
+relative roles that change when the ego changes lanes.
+
+14.2 NEW NEURAL-NETWORK INPUT — 18 FEATURES TOTAL
+
+The Actor and Critic receive only:
+
+  A. Six ego-state features:
+       - Ego speed.
+       - Ego acceleration.
+       - Three-element one-hot encoding of the ego's absolute lane ID.
+       - Episode progress.
+
+  B. Twelve processed EDM features:
+       - Four features for Lane 1.
+       - Four features for Lane 2.
+       - Four features for Lane 3.
+
+Therefore:
+
+  NN input dimension = 6 + (3 lanes * 4 EDM features) = 18.
+
+Raw surrounding-vehicle slots are NOT concatenated into the NN input.
+The six-nearest-vehicle-slot representation is removed from the active
+policy input, transition storage and Critic bootstrap input. Raw traffic
+measurements remain inside the simulator/EDM calculation, where they are
+used to derive the processed lane information.
+
+The Actor and Critic use the same 18-dimensional processed input through
+the shared encoder. The Actor retains its lane-selection head and direct
+acceleration head; the Critic estimates value from the shared latent
+representation.
+
+14.3 FOUR EDM FEATURES PER ABSOLUTE LANE
+
+For each lane, the evaluator produces these four features in this exact
+order:
+
+  1. ACCELERATION-PHASE DURATION
+     Estimated time for which the ego can continue accelerating at the
+     configured maximum physical acceleration before either the current
+     two-second following margin is consumed or the speed limit is reached.
+
+  2. POTENTIAL SPEED
+     Estimated ego speed at the end of that acceleration phase. It is
+     capped at the configured speed limit.
+
+  3. ESTIMATED FOLLOWING SPEED
+     Current front-vehicle speed when a front vehicle exists. If there is
+     no front vehicle, the speed limit is used as the free-flow estimate.
+
+  4. FOLLOWING-DISTANCE MARGIN M
+     M_i = current front bumper gap - (2 seconds * front-vehicle speed).
+
+The raw feature order for the full vector is therefore:
+
+  Lane 1: acceleration time, potential speed, following speed, M
+  Lane 2: acceleration time, potential speed, following speed, M
+  Lane 3: acceleration time, potential speed, following speed, M
+
+All four features are normalized before being passed to the NN. The
+maximum acceleration used by the current estimator is the configured
+MAX_PHYSICAL_ACCELERATION_MPS2. The acceleration estimate assumes
+constant front-vehicle speed during the calculation; it is a compact,
+deterministic lane-opportunity estimate, not a full future traffic
+simulation or trajectory rollout.
+
+14.4 INTERPRETATION OF THE ACCELERATION ESTIMATE
+
+For a lane with a front vehicle, the current front gap is compared with
+the two-second reference gap to obtain M. The evaluator estimates how
+long maximum ego acceleration would take to consume the available margin,
+accounting for the ego/front relative speed, and compares this with the
+time needed to reach the speed limit. The shorter applicable duration
+defines the estimated acceleration phase. Potential speed is calculated
+from ego speed plus configured acceleration over that duration, capped
+at the speed limit.
+
+If M is already zero or negative, the estimated remaining acceleration
+phase is zero under this simplified model. If there is no front vehicle,
+the lane is treated as free-flow for this estimate: acceleration remains
+available until the speed limit, and the speed limit is used as the
+following-speed estimate. An unbounded M is represented by its maximum
+normalized value in the NN input; diagnostic output may retain infinity
+for the raw, unbounded quantity.
+
+These estimates describe the opportunity indicated by the current
+snapshot. They do not guarantee that the ego will actually attain the
+potential speed, and they do not command the ego to accelerate or follow
+at the estimated speed.
+
+14.5 EDM AND RL RESPONSIBILITIES REMAIN SEPARATE
+
+The revised EDM supplies a compact description of each lane's current
+acceleration opportunity and following condition. The RL agent learns
+how to use these features together with ego state to select an absolute
+lane ID and acceleration action.
+
+EDM still does not:
+  - Select or rank a lane on behalf of the Actor.
+  - Prescribe a target speed or force speed matching.
+  - Decide whether a lane change or acceleration action is allowed.
+  - Apply an action mask, veto, safety shield or rule-based override.
+  - Modify the reward or add a predicted-risk penalty.
+
+The current reward implementation remains separate from EDM: it retains
+the acceleration-related reward and actual collision penalty. The
+simulator remains responsible for vehicle dynamics and actual collision
+detection.
+
+14.6 TRAFFIC SCOPE — FAST REAR VEHICLES DEFERRED
+
+No faster approaching rear-vehicle population or fast-rear-vehicle
+scenario is introduced in this update. The existing traffic-generation
+and ADT configuration is retained, including zero initially generated
+rear vehicles per lane. More challenging rear-approach traffic is
+explicitly deferred until the current processed-input model trains and
+works reliably. Do not add fast rear vehicles as part of this baseline
+change.
+
+14.7 CURRENT IMPLEMENTATION SETTINGS TO RECORD
+
+  Number of lanes:                         3
+  Fixed lane IDs:                           Lane 1=0, Lane 2=1, Lane 3=2
+  Ego-state input dimension:                6
+  EDM features per lane:                    4
+  Total processed EDM input dimension:      12
+  Total Actor/Critic input dimension:       18
+  Following-time reference:                 2.0 seconds
+  Maximum physical acceleration:            5.0 m/s^2
+  Speed limit:                              40.0 m/s
+  Simulator frequency:                     5 Hz
+  Policy frequency:                         5 Hz
+  Instantaneous lane-change mode:           enabled
+  Initially generated rear vehicles/lane:   0
+  Fast approaching rear vehicles:           deferred / not introduced
+
+These values describe the current Arood_NEW.py configuration and should
+be updated if the code configuration changes.
+
+14.8 VALIDATION PRIORITIES FOR THIS VERSION
+
+Before long training runs:
+  1. Confirm the NN receives exactly 18 finite features at every decision.
+  2. Confirm the lane feature order is always Lane 1, Lane 2, Lane 3 and
+     the lane IDs remain absolute after ego lane changes.
+  3. Check all four EDM values independently for each lane against
+     hand-calculated examples.
+  4. Check the acceleration-phase duration and potential-speed estimate
+     when M is positive, zero, negative, and unbounded.
+  5. Confirm that a lane with no front vehicle is represented as a
+     free-flow opportunity without producing NaN or infinity in the NN
+     input.
+  6. Confirm that no raw surrounding-vehicle slot is passed to the Actor,
+     Critic, replay/transition record or bootstrap calculation.
+  7. Confirm the Actor's selected lane and acceleration reach the
+     simulator without EDM intervention.
+  8. Keep the current rear-traffic setup unchanged while validating this
+     baseline. Add faster rear vehicles only in a later experiment.
+  9. Evaluate actual collision rate as the primary safety metric and
+     safely travelled distance as the secondary efficiency metric.
+
+UPDATED CONCISE DESIGN STATEMENT
+--------------------------------
+
+The current AROOD baseline uses one Actor-Critic RL agent and three
+ deterministic EDM evaluators in fixed absolute Lane 1, Lane 2 and Lane 3
+order (policy IDs 0, 1 and 2). The neural network receives six ego-state
+features and twelve processed EDM features, for an 18-dimensional input.
+For each lane, EDM provides acceleration-phase duration, potential speed,
+estimated following speed and the two-second following-distance margin M.
+Raw surrounding-vehicle slots and raw traffic measurements are not direct
+neural-network inputs; they are used internally to calculate these
+processed features. EDM remains informational only, while the RL agent
+retains full authority over lane selection and acceleration. No fast
+approaching rear vehicles are introduced until the current model works
+reliably. The research priority remains SAFETY FIRST, followed by
+improving safely travelled distance.
+
+END OF IMPLEMENTED DESIGN UPDATE
