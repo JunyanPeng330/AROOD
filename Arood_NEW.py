@@ -2836,7 +2836,9 @@ class EDMActorCritic(nn.Module):
 
     def latent(self, ego_state, six_slots, edm_features):
         vector = _predictive_policy_input(ego_state, six_slots, edm_features)
-        return self.encoder(to_tensor(vector).unsqueeze(0))
+        return self.encoder(
+            torch.as_tensor(vector, dtype=torch.float32, device=DEVICE).unsqueeze(0)
+        )
 
     def value(self, ego_state, six_slots, edm_features):
         return self.critic_head(
