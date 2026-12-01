@@ -1,3 +1,276 @@
 New design of AROOD research
 
 New changes:
+
+AROOD: PREDICTIVE EDM–GUIDED LANE–SPEED REINFORCEMENT LEARNING
+Design Summary
+===============================================================
+
+1. CORE RESEARCH IDEA
+---------------------
+
+The proposed AROOD architecture uses one Reinforcement Learning (RL)
+Actor–Critic agent to learn two strategic driving decisions:
+
+  (1) WHERE to drive: select the most beneficial target lane.
+  (2) HOW FAST to drive: select an appropriate target speed.
+
+The agent learns these strategic decisions rather than learning low-level
+vehicle operations as separate actions. KEEP, CHANGE LANE, acceleration and
+deceleration are physical operations used to execute the agent's decisions.
+
+The central design principle is:
+
+  EDM and TTC provide information to the learning architecture; they do not
+  dictate the agent's decisions.
+
+The objective is to retain a clear distinction between strategic learning,
+environmental prediction and physical execution.
+
+2. OVERALL ARCHITECTURE
+-----------------------
+
+The baseline consists of three connected components:
+
+  A. One RL Actor–Critic agent.
+  B. Three deterministic Environmental Decision Module (EDM) evaluators.
+  C. A low-level execution controller connected to the highway simulator.
+
+The information flow is:
+
+  Ego state + six nearest-vehicle slots
+                  |
+                  v
+       Three deterministic EDMs
+       LEFT / CURRENT / RIGHT
+                  |
+                  v
+       Aggregated policy features
+                  |
+                  v
+          RL Actor–Critic
+        /                 \
+ Target lane role      Target speed
+        \                 /
+         v               v
+       Low-level execution controller
+                  |
+                  v
+        Highway simulator and physics
+                  |
+                  v
+      Actual rewards, outcomes and Critic
+                  |
+                  +---- learning feedback
+
+3. THREE DETERMINISTIC EDM EVALUATORS
+------------------------------------
+
+There are three independent lane evaluators:
+
+  - LEFT lane evaluator
+  - CURRENT lane evaluator
+  - RIGHT lane evaluator
+
+Each evaluator assesses the corresponding lane from the ego vehicle's
+current perspective. All three must use the same synchronized snapshot of
+the ego vehicle and surrounding traffic.
+
+Each lane evaluator considers:
+
+  - Physical lane availability and road-boundary feasibility.
+  - Front and rear vehicle gaps.
+  - Relative speeds and longitudinal Time-To-Collision (TTC).
+  - Predicted safety development over a short fixed horizon.
+  - Candidate target-speed outcomes.
+  - Expected short-term progress and predicted risk.
+
+For the initial baseline, the EDM evaluators are deterministic and
+rule-based. Their calculations should remain simple, transparent and
+reproducible so that their effects can be analysed. More flexible or
+adaptive evaluators are future extensions, not requirements of this baseline.
+
+The EDM predictions are estimates. The simulator remains the source of
+truth for actual vehicle dynamics and collision outcomes.
+
+4. RL ACTOR–CRITIC: LEARNING LANE AND SPEED
+------------------------------------------
+
+The Actor receives three categories of information:
+
+  (1) Ego vehicle state, including its live position, speed and lane.
+  (2) Six nearest-vehicle slots: front and rear vehicles for each of the
+      LEFT, CURRENT and RIGHT lane roles.
+  (3) The aggregated features produced by the three EDM evaluators.
+
+The six surrounding-vehicle slots retain the ego-centred representation.
+They should be updated as the ego changes lane or overtakes other vehicles.
+Each slot can represent presence, longitudinal gap, relative speed and TTC.
+Missing vehicles must be represented consistently as absent or maximally
+distant, rather than being confused with a zero-distance vehicle.
+
+The Actor produces a hybrid strategic action:
+
+  - A categorical target-lane role: LEFT, CURRENT or RIGHT.
+  - A continuous target-speed value.
+
+Thus, the RL agent learns both lane selection and desired speed. It does not
+directly choose raw acceleration or a raw KEEP/CHANGE command as its
+strategic action.
+
+The Critic estimates the value of the policy state and is trained using
+actual simulator rewards and outcomes. EDM-predicted returns are not a
+replacement for real environment feedback.
+
+5. LOW-LEVEL PHYSICAL EXECUTION
+-------------------------------
+
+The high-level target lane and target speed are translated into the
+simulator's existing physical action interface.
+
+LANE EXECUTION
+  - If the target lane is the current lane, execute KEEP.
+  - If the target lane is an adjacent lane, execute CHANGE LANE.
+  - Retain the agreed instantaneous lane-change style.
+  - Preserve the ego vehicle's longitudinal position and speed during the
+    lateral lane transition, then continue through the simulator's normal
+    physics and collision processing.
+
+SPEED EXECUTION
+  - A low-level target-speed controller compares current speed with the
+    Actor's target speed.
+  - The controller converts the speed error into a normalized
+    acceleration/deceleration command.
+  - The simulator applies the configured vehicle dynamics and physical
+    limits.
+
+The low-level controller executes the strategic decision; it does not
+become a second strategic decision-maker.
+
+6. SYNCHRONIZED OBSERVATION AND COLLISION GEOMETRY
+--------------------------------------------------
+
+At every policy step, the ego's position, speed and lane must be read from
+the live simulator. The six-slot observation and all three EDM evaluators
+must use the same synchronized ego/traffic snapshot.
+
+This prevents stale ego coordinates or inconsistent lane assessments after
+lane changes and overtaking events.
+
+Nearest vehicles should be selected using physical bumper clearance rather
+than centre-to-centre distance alone.
+
+The distinction between TTC and collision geometry is important:
+
+  - TTC describes longitudinal closing threat.
+  - Vehicle-body geometry determines whether vehicle bodies actually
+    intersect.
+
+A conservative 5 m clearance margin is retained in the agreed gap/TTC
+safety logic. The simulator's actual collision geometry remains authoritative
+for deciding whether a collision has occurred.
+
+7. SAFETY PHILOSOPHY: NO EDM SAFETY OVERRIDE
+--------------------------------------------
+
+Predicted risk is information for learning, not a mandatory action filter.
+
+The EDM may report that a lane or target speed is risky. This information
+can enrich the policy input and contribute an anticipatory predicted-risk
+penalty to the reward. The Actor must nevertheless learn how to respond.
+
+The baseline does NOT use a TTC-based safety supervisor that automatically
+replaces the Actor's selected lane or speed.
+
+Only genuine physical infeasibility, such as a road boundary or a lane that
+cannot physically be entered, may invalidate a lane choice. This preserves
+the intended RL learning problem while retaining interpretable environmental
+information.
+
+8. REWARD AND RESEARCH OBJECTIVES
+---------------------------------
+
+The research objectives are prioritized:
+
+  PRIMARY OBJECTIVE — SAFETY
+    Minimize actual collisions and learn to anticipate dangerous situations.
+
+  SECONDARY OBJECTIVE — EFFICIENCY
+    Maximize safely travelled distance, measured in metres.
+
+Predicted collision risk can provide an anticipatory penalty, encouraging
+the policy to respond before an actual collision. Actual collisions remain
+genuine negative outcomes and the simulator determines the actual result.
+
+The reward design should avoid encouraging:
+  - Remaining stationary as a way to achieve apparent safety.
+  - Staying in one lane regardless of the surrounding traffic.
+  - Excessive deceleration or unnecessarily low speeds.
+
+The baseline does not impose an independent lane-change penalty or
+deceleration penalty unless later experiments provide a clear reason to
+introduce one.
+
+The Critic learns from actual environment rewards and outcomes. EDM
+predictions support the learning process but do not substitute for the
+simulator's feedback.
+
+9. WHAT IS DELIBERATELY DEFERRED
+-------------------------------
+
+To keep the initial architecture interpretable and experimentally
+manageable, the following are future extensions:
+
+  - Adaptive or learned EDM evaluators.
+  - Multi-agent or hierarchical-agent arrangements in which evaluators
+    become more autonomous.
+  - More sophisticated traffic prediction and driver-behaviour models.
+  - Faster approaching rear vehicles and richer traffic scenarios.
+  - Joint temporal attention over EDM conditions and actual reward outcomes.
+
+For the future attention design, the preferred direction is
+"joint temporal attention over EDM conditions and reward outcomes".
+The emphasis is on how environmental conditions and reward consequences
+evolve over time, rather than merely assigning spatial importance weights
+to the six surrounding-vehicle slots.
+
+10. EXPERIMENTAL VALIDATION PLAN
+--------------------------------
+
+Before long training runs, validate the architecture with short diagnostic
+episodes:
+
+  1. Confirm that the simulator, policy and low-level controller exchange
+     actions and observations consistently.
+  2. Confirm that all three EDM evaluators use the same live ego/traffic
+     snapshot.
+  3. Verify that LEFT, CURRENT and RIGHT map correctly to physical lane IDs.
+  4. Check that the six nearest-vehicle slots update correctly after lane
+     changes and overtaking.
+  5. Inspect collisions using longitudinal TTC, bumper gaps, lateral overlap
+     and actual vehicle-body geometry.
+  6. Verify that instantaneous lane changes preserve longitudinal position
+     and speed and that normal collision detection still follows.
+  7. Verify that target-speed commands produce the expected acceleration
+     and deceleration within physical limits.
+  8. Evaluate collisions as the primary safety metric and safely travelled
+     distance in metres as the secondary efficiency metric.
+  9. Begin longer training only after these checks pass.
+
+11. CONCISE DESIGN STATEMENT
+----------------------------
+
+AROOD uses a single Actor–Critic agent to learn target-lane and target-speed
+decisions. Three deterministic, interpretable EDM evaluators independently
+assess the LEFT, CURRENT and RIGHT lanes using a synchronized ego-centred
+traffic snapshot. Their predicted safety and efficiency information enriches
+the policy input and anticipatory reward, but does not override the learned
+decision. A low-level controller translates the strategic decision into
+instantaneous lane changes and longitudinal acceleration commands, while
+the highway simulator remains the source of truth for vehicle dynamics and
+collision geometry.
+
+The research objective is SAFETY FIRST, followed by efficient safely
+travelled distance.
+
+END OF DESIGN SUMMARY
