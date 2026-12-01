@@ -349,8 +349,8 @@ def _vehicle_overlaps_lane_corridor(road, vehicle, lane_index):
 
 # --- Experiment identity and outputs ---
 EXPERIMENT_NAME = "AROOD_EDM_ActorCritic"
-OUTPUT_DIR = "Q_EDM_AC_new"
-MODEL_PATH = os.path.join("policy", "Q_EDM_AC_new2.pt")
+OUTPUT_DIR = "AROOD_predictive_EDM_lane_speed"
+MODEL_PATH = os.path.join("policy", "AROOD_predictive_EDM_lane_speed.pt")
 reward_path = os.path.join(OUTPUT_DIR, "training_return2.png")
 METRICS_CSV_PATH = os.path.join(OUTPUT_DIR, "training_metrics2.csv")
 METRICS_JSONL_PATH = os.path.join(OUTPUT_DIR, "training_metrics2.jsonl")
@@ -3740,7 +3740,7 @@ def train(simulator, policy):
                     "phase": "predictive_edm_lane_speed",
                     "episode_number": episode + 1,
                     "step": steps,
-                    "ego_position_before_xy_m": vehicles_before[0]["position_xy_m"] if vehicles_before else None,
+                    "ego_position_before_xy_m": next((v["position_xy_m"] for v in vehicles_before if v.get("is_ego")), None),
                     "ego_state_before": ego_state.tolist(),
                     "ego_state_after": next_ego_state.tolist(),
                     "six_nearest_slots_before": slots.tolist(),
