@@ -678,8 +678,8 @@ def _safe_float_for_diagnostic(value):
 class HighwaySimulator:
     """HighwayEnv adapter with continuous ADT traffic and six nearest slots.
 
-    The active policy obtains fixed Lane 1/2/3 slot features and predictive EDM
-    evaluations through the bindings installed below. This class also preserves
+    The active policy obtains fixed Lane 1/2/3 slot features and instantaneous
+    lane-benefit EDM measurements. This class also preserves
     native vehicle physics, collision termination, and instantaneous lane changes.
     """
 
@@ -2525,7 +2525,9 @@ def _arood_safe_norm(value, maximum, signed=False):
     except (TypeError, ValueError):
         x = float("inf")
     if not np.isfinite(x):
-        return 1.0 if not signed else 0.0
+        if not signed:
+            return 1.0
+        return 1.0 if x > 0.0 else (-1.0 if x < 0.0 else 0.0)
     if signed:
         return float(np.clip(x / max(float(maximum), 1e-6), -1.0, 1.0))
     return float(np.clip(max(0.0, x) / max(float(maximum), 1e-6), 0.0, 1.0))
@@ -2554,14 +2556,18 @@ def _arood_evaluate_instantaneous_edm(self, lane_metrics=None):
         front_gap = float(values.get("front_gap", float("inf")))
         rear_gap = float(values.get("rear_gap", float("inf")))
         front_speed_value = values.get("front_speed")
-        has_front = front_speed_value is not None and np.isfinite(float(front_speed_value))
-        estimated_following_speed = (
-            max(0.0, float(front_speed_value)) if has_front else SPEED_LIMIT_MPS
+        has_front = (
+            front_speed_value is not None
+            and np.isfinite(float(front_speed_value))
         )
-        if np.isfinite(front_gap):
+        estimated_following_speed = (
+            max(0.0, float(front_speed_value)) if has_front else None
+        )
+        if has_front and np.isfinite(front_gap):
             reference_gap = FOLLOWING_TIME_HEADWAY_S * estimated_following_speed
             following_margin = front_gap - reference_gap
         else:
+            reference_gap = None
             following_margin = float("inf")
 
         front_ttc = float(values.get("front_ttc_buffer", float("inf")))
@@ -2572,7 +2578,10 @@ def _arood_evaluate_instantaneous_edm(self, lane_metrics=None):
             _arood_safe_norm(rear_ttc, EDM_TTC_INPUT_MAX_S),
             _arood_safe_norm(rear_gap, EDM_GAP_INPUT_MAX_M),
             _arood_safe_norm(following_margin, EDM_GAP_INPUT_MAX_M, signed=True),
-            _arood_safe_norm(estimated_following_speed, SPEED_LIMIT_MPS),
+            (
+                _arood_safe_norm(estimated_following_speed, SPEED_LIMIT_MPS)
+                if has_front else 1.0
+            ),
         ]
         flattened.extend(lane_features)
         lane_results.append({
@@ -2594,9 +2603,7 @@ def _arood_evaluate_instantaneous_edm(self, lane_metrics=None):
             "front_speed_mps": (
                 float(front_speed_value) if has_front else None
             ),
-            "two_second_reference_gap_m": (
-                FOLLOWING_TIME_HEADWAY_S * estimated_following_speed
-            ),
+            "two_second_reference_gap_m": reference_gap,
             "following_distance_margin_m": following_margin,
             "estimated_steady_following_speed_mps": estimated_following_speed,
             "features": lane_features,
