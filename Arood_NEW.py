@@ -74,8 +74,9 @@ SIMULATOR_OFFROAD_TERMINAL = False
 INSTANT_LANE_CHANGE_MODE = True
 LANE_CHANGE_PROCESSING_STEPS = 0
 
-# --- Reward: realized progress utility + actual collision outcome ---
-COLLISION_PENALTY_MULTIPLIER = 10.0
+# --- Reward: normalized actual acceleration + actual collision penalty ---
+ACCELERATION_REWARD_MAX_MPS2 = 5.0
+COLLISION_PENALTY_MULTIPLIER = 5.0
 
 # --- Vehicle geometry and EDM semantics ---
 VEHICLE_LENGTH_M = 5.0
@@ -2779,19 +2780,19 @@ class EDMActorCritic(nn.Module):
         return log_prob, value
 
 
-def _arood_actual_reward(collision, transition_distance_m):
-    """Reward realized progress and actual collision outcomes only."""
-    progress_utility = float(np.clip(
-        transition_distance_m / max(SPEED_LIMIT_MPS * POLICY_DT_S, 1e-6),
-        0.0, 1.5
+def _arood_actual_reward(collision, actual_acceleration_mps2):
+    """Reward measured ego acceleration and penalize an actual collision."""
+    acceleration_reward = float(np.clip(
+        float(actual_acceleration_mps2) / max(ACCELERATION_REWARD_MAX_MPS2, 1e-6),
+        -1.0, 1.0
     ))
     collision_penalty = float(COLLISION_PENALTY_MULTIPLIER) if collision else 0.0
-    reward = progress_utility - collision_penalty
+    reward = acceleration_reward - collision_penalty
     return float(reward), {
-        "safe_progress_utility": progress_utility,
+        "actual_acceleration_mps2": float(actual_acceleration_mps2),
+        "acceleration_reward": acceleration_reward,
         "collision_penalty": collision_penalty,
-        "deceleration_penalty": 0.0,
-        "lane_change_penalty": 0.0,
+        "predicted_risk_penalty": 0.0,
         "total_reward": float(reward),
     }
 
@@ -2875,7 +2876,9 @@ def train(simulator, policy):
         "instant_lane_change_mode": INSTANT_LANE_CHANGE_MODE,
         "lane_change_processing_steps": LANE_CHANGE_PROCESSING_STEPS,
         "lane_evaluation_snapshot": "one synchronized instantaneous traffic snapshot shared by all three lane evaluators",
-        "deceleration_penalty": 0.0,
+        "reward_function": "clip(actual_ego_acceleration_mps2 / 5.0, -1.0, 1.0) - 5.0 * actual_collision",
+        "acceleration_reward_normalization_mps2": ACCELERATION_REWARD_MAX_MPS2,
+        "collision_penalty": COLLISION_PENALTY_MULTIPLIER,
     }
     with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
         json.dump(config, handle, indent=2, ensure_ascii=False)
@@ -2929,7 +2932,10 @@ def train(simulator, policy):
             collision = bool(info.get("collision", False))
             road_s_after = float(simulator._road_longitudinal_position(next_ego))
             distance = max(0.0, road_s_after - road_s_before)
-            reward, reward_components = _arood_actual_reward(collision, distance)
+            actual_acceleration_mps2 = (speed_after - speed_before) / max(POLICY_DT_S, 1e-6)
+            reward, reward_components = _arood_actual_reward(
+                collision, actual_acceleration_mps2
+            )
 
             next_ego_state, next_slots, next_edm_eval = simulator.get_policy_inputs()
             next_edm = next_edm_eval["features"]
