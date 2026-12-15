@@ -52,7 +52,7 @@ SEED = 42
 # --- Training ---
 NUM_ONLINE_EPISODES = 160
 MAX_EPISODE_STEPS = 1500                 # RL decisions per episode
-GAMMA = 0.95                             # Longer-horizon discount per policy decision
+GAMMA = 1.0                              # Undiscounted complete-episode context return
 POLICY_LR = 3e-4
 HIDDEN_DIM = 128
 VALUE_LOSS_WEIGHT = 0.5
@@ -199,7 +199,7 @@ EDM_FEATURE_ORDER = (
     "rear_ttc_to_5m_clearance",
     "rear_bumper_gap",
 )
-N_STEP_RETURN_HORIZON = 8
+# Complete-episode Monte-Carlo returns; no fixed n-step reward horizon.
 POLICY_INPUT_DIM = EGO_STATE_DIM + INSTANT_EDM_FEATURE_DIM
 ACCELERATION_LOG_STD_INIT = -0.5
 
@@ -2869,7 +2869,7 @@ def _arood_safety_progress_score(safety_assessment):
 
 
 def _arood_actual_reward(collision, speed_after_mps, speed_change_mps, safety_assessment, previous_safety_assessment):
-    """Safety-first, non-negative step reward with a separate collision cost.
+    """Evaluate the immediate resulting driving context.
 
     Safety progress is the signed change in normalized safety quality:
     improvement is rewarded, deterioration is penalized, and no change is
@@ -2877,6 +2877,7 @@ def _arood_actual_reward(collision, speed_after_mps, speed_change_mps, safety_as
     unsafe. State and efficiency rewards retain their safety gating.
 
     A physical collision overrides all other terms and receives exactly -10.
+    Episode-level accumulation is handled separately by the learner.
     """
     collision = bool(collision)
     # A recorded physical collision is unsafe even if the post-collision
@@ -2951,32 +2952,37 @@ def _arood_actual_reward(collision, speed_after_mps, speed_change_mps, safety_as
     }
 
 
-def _arood_update_episode_nstep(policy, transitions):
+def _arood_update_episode_returns(policy, transitions):
+    """Update actor and critic from complete-episode Monte-Carlo returns.
+
+    Each transition receives its full undiscounted return-to-go:
+        G_t = r_t + r_(t+1) + ... + r_T
+
+    There is no fixed n-step window and no value bootstrap at the episode
+    boundary. The actor is updated once after the complete episode has been
+    collected; the critic regresses each visited state onto its full
+    episode-to-go return. The configured gamma is 1.0 for the agreed
+    undiscounted sum of driving-context scores.
+    """
     if not transitions:
         return 0.0, 0.0
-    log_probs, values, returns = [], [], []
-    count = len(transitions)
-    for index, item in enumerate(transitions):
-        accumulated = 0.0
-        discount = 1.0
-        bootstrap_item = None
-        terminal = False
-        for offset in range(N_STEP_RETURN_HORIZON):
-            j = index + offset
-            if j >= count:
-                break
-            accumulated += discount * float(transitions[j]["reward"])
-            discount *= GAMMA
-            bootstrap_item = transitions[j]
-            if bool(transitions[j]["done"]):
-                terminal = True
-                break
-        if not terminal and bootstrap_item is not None:
-            accumulated += discount * float(policy.value(
-                bootstrap_item["next_ego"],
-                bootstrap_item["next_edm"]
-            ).detach().cpu().item())
 
+    count = len(transitions)
+    returns = [0.0] * count
+    running_return = 0.0
+
+    for index in range(count - 1, -1, -1):
+        item = transitions[index]
+        # A terminal transition closes the return sequence. In normal
+        # operation collision ends collection immediately; this also keeps
+        # the calculation correct if a terminal flag appears in the buffer.
+        if bool(item["done"]):
+            running_return = 0.0
+        running_return = float(item["reward"]) + GAMMA * running_return
+        returns[index] = running_return
+
+    log_probs, values = [], []
+    for item in transitions:
         log_prob, value = policy.evaluate_sample(
             item["ego"], item["edm"],
             item["target_lane_index"],
@@ -2984,15 +2990,18 @@ def _arood_update_episode_nstep(policy, transitions):
         )
         log_probs.append(log_prob.reshape(()))
         values.append(value.reshape(()))
-        returns.append(accumulated)
 
     log_prob_tensor = torch.stack(log_probs)
     value_tensor = torch.stack(values)
     return_tensor = torch.as_tensor(returns, dtype=torch.float32, device=DEVICE)
+
+    # The critic baseline reduces policy-gradient variance. The same complete
+    # episode-to-go targets train the critic; no TD/n-step bootstrap is used.
     advantage = return_tensor - value_tensor
     actor_loss = -(log_prob_tensor * advantage.detach()).mean()
     critic_loss = F.mse_loss(value_tensor, return_tensor)
     loss = actor_loss + VALUE_LOSS_WEIGHT * critic_loss
+
     policy.optimizer.zero_grad(set_to_none=True)
     loss.backward()
     torch.nn.utils.clip_grad_norm_(policy.parameters(), MAX_GRAD_NORM)
@@ -3024,7 +3033,12 @@ def train(simulator, policy):
         "edm_predictive_rollouts": False,
         "fast_rear_vehicles_introduced": False,
         "edm_reward_penalty": False,
-        "n_step_return_horizon": N_STEP_RETURN_HORIZON,
+        "return_estimator": "complete_episode_monte_carlo_return_to_go",
+        "return_horizon": "entire_episode",
+        "discount_factor": GAMMA,
+        "discounting": "undiscounted_sum_of_timestep_context_rewards",
+        "policy_update_timing": "one_actor_critic_update_after_each_complete_episode",
+        "value_bootstrap_at_episode_boundary": False,
         "ego_state_dimension": EGO_STATE_DIM,
         "raw_vehicle_slot_dimension_to_network": 0,
         "processed_edm_dimension": INSTANT_EDM_FEATURE_DIM,
@@ -3184,11 +3198,12 @@ def train(simulator, policy):
             if done:
                 break
 
-        actor_loss, critic_loss = _arood_update_episode_nstep(policy, transitions)
+        actor_loss, critic_loss = _arood_update_episode_returns(policy, transitions)
         elapsed = time.time() - started
         row = {
             "episode": episode + 1,
             "episode_return": float(episode_return),
+            "mean_reward_per_step": float(episode_return / max(steps, 1)),
             "steps": int(steps),
             "collisions": int(collisions),
             "collision_incidence": int(collisions > 0),
@@ -3212,7 +3227,8 @@ def train(simulator, policy):
             handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
         print(
             f"[EP {episode + 1:03d}/{NUM_ONLINE_EPISODES}] "
-            f"return={episode_return:.2f} collisions={collisions} "
+            f"return={episode_return:.2f} mean_reward={episode_return / max(steps, 1):.4f} "
+            f"collisions={collisions} "
             f"safe_distance={safe_distance:.1f}m safety_violations={safety_violations} "
             f"mean_speed={row['mean_speed_mps']:.2f}m/s "
             f"lane_changes={lane_changes} steps={steps} {elapsed:.1f}s"
@@ -3241,6 +3257,8 @@ def train(simulator, policy):
 
     summary = {
         "episodes": len(episode_rows),
+        "mean_episode_return": float(np.mean([r["episode_return"] for r in episode_rows])) if episode_rows else 0.0,
+        "mean_reward_per_step": float(np.mean([r["mean_reward_per_step"] for r in episode_rows])) if episode_rows else 0.0,
         "mean_collision_incidence": float(np.mean([r["collision_incidence"] for r in episode_rows])) if episode_rows else 0.0,
         "mean_safe_travel_distance_m": float(np.mean([r["safe_travel_distance_m"] for r in episode_rows])) if episode_rows else 0.0,
         "mean_safety_compliant_distance_m": float(np.mean([r["safety_compliant_distance_m"] for r in episode_rows])) if episode_rows else 0.0,
@@ -3266,7 +3284,7 @@ def main():
     print(
         f"Timing: simulator={SIMULATION_FREQUENCY_HZ}Hz, policy={POLICY_FREQUENCY_HZ}Hz, "
         f"two-second following reference={FOLLOWING_TIME_HEADWAY_S:.1f}s, "
-        f"RL n-step return={N_STEP_RETURN_HORIZON}, gamma={GAMMA}."
+        f"complete-episode Monte-Carlo return, gamma={GAMMA}."
     )
     simulator = create_highway_simulator()
     policy = EDMActorCritic().to(DEVICE)
