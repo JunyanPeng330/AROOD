@@ -86,8 +86,8 @@ GATE_HIGH = 0.80                        # Above this quality, permit a safety/ef
 SAFETY_STATE_REWARD_WEIGHT = 1.0
 EFFICIENCY_STATE_REWARD_WEIGHT = 2.0
 HIGH_GATE_SAFETY_WEIGHT = 0.5           # Lower safety weight above Gate-High permits trade-offs
-SAFETY_PROGRESS_MARGIN_SCALE_M = 20.0
-SAFETY_PROGRESS_REAR_GAP_SCALE_M = 20.0
+SAFETY_STATE_MARGIN_SCALE_M = 20.0
+SAFETY_STATE_REAR_GAP_SCALE_M = 20.0
 
 # --- Vehicle geometry and EDM semantics ---
 VEHICLE_LENGTH_M = 5.0
@@ -2847,12 +2847,12 @@ def _arood_safety_state_score(safety_assessment):
     ttc_score = float(np.clip(
         min_ttc / max(SAFETY_MIN_TTC_S, 1e-8), 0.0, 1.0
     ))
-    margin_scale = max(SAFETY_PROGRESS_MARGIN_SCALE_M, 1e-8)
+    margin_scale = max(SAFETY_STATE_MARGIN_SCALE_M, 1e-8)
     front_margin_score = (
         1.0 if np.isposinf(front_margin) else
         float(np.clip((front_margin + 0.5 * margin_scale) / margin_scale, 0.0, 1.0))
     )
-    rear_scale = max(SAFETY_PROGRESS_REAR_GAP_SCALE_M, 1e-8)
+    rear_scale = max(SAFETY_STATE_REAR_GAP_SCALE_M, 1e-8)
     rear_gap_score = (
         1.0 if np.isposinf(rear_gap) else
         float(np.clip((rear_gap - TTC_CLEARANCE_MARGIN_M) / rear_scale, 0.0, 1.0))
@@ -3058,8 +3058,8 @@ def train(simulator, policy):
         "max_acceleration_per_policy_step_mps": MAX_ACCELERATION_PER_POLICY_STEP_MPS,
         "speed_at_or_above_limit": "no reward for merely maintaining or exceeding the speed limit",
         "collision_penalty": COLLISION_PENALTY_MULTIPLIER,
-        "safety_state_margin_scale_m": SAFETY_PROGRESS_MARGIN_SCALE_M,
-        "safety_state_rear_gap_scale_m": SAFETY_PROGRESS_REAR_GAP_SCALE_M,
+        "safety_state_margin_scale_m": SAFETY_STATE_MARGIN_SCALE_M,
+        "safety_state_rear_gap_scale_m": SAFETY_STATE_REAR_GAP_SCALE_M,
     }
     with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
         json.dump(config, handle, indent=2, ensure_ascii=False)
